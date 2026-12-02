@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::manifest::action::{
     RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
 };
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, RowSequenceProvenance};
 
 const EDIT: &str =
     include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-edit.json");
@@ -132,4 +132,74 @@ fn test_file_meta_row_sequence_provenance_is_optional() {
             .get("row_sequence_provenance")
             .is_none()
     );
+}
+
+/// The substitution bound is optional in a manifest, and a stated one survives the round
+/// trip, including the zero sentinel.
+#[test]
+fn test_file_meta_substituted_cut_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    let legacy = &edit.files_to_add[0];
+    assert_eq!(None, legacy.row_sequence_provenance);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("row_sequence_provenance")
+            .is_none()
+    );
+
+    for cut in [0, 7] {
+        let stated = FileMeta {
+            row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(cut)),
+            ..legacy.clone()
+        };
+        assert_ne!(legacy, &stated);
+        // A bound is never the affirmative statement, so a physical read stays closed.
+        assert!(!stated.has_original_row_sequences());
+        let encoded = serde_json::to_value(&stated).unwrap();
+        assert_eq!(
+            json!({"substituted_up_to": {"cut": cut}}),
+            encoded["row_sequence_provenance"]
+        );
+        assert_eq!(stated, serde_json::from_value::<FileMeta>(encoded).unwrap());
+    }
+}
+
+#[rstest::rstest]
+#[case("table_compaction")]
+#[case("extensions")]
+#[test]
+fn test_staging_manifest_prototype_state_is_rejected(#[case] field: &str) {
+    // Staging blobs are parsed as standalone manifests, so they need the same gate
+    // as checkpoints and deltas instead of silently dropping recovery evidence.
+    assert!(RegionManifest::decode(MANIFEST.as_bytes()).is_ok());
+    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest[field] = json!({"legacy_state": true});
+    assert!(matches!(
+        RegionManifest::decode(&serde_json::to_vec(&manifest).unwrap()),
+        Err(crate::error::Error::UnsupportedOperation { .. })
+    ));
+}
+
+#[rstest::rstest]
+#[case("table_compaction")]
+#[case("extensions")]
+#[test]
+fn test_prototype_task_state_is_not_silently_discarded(#[case] field: &str) {
+    let mut actions: serde_json::Value = serde_json::from_str(EDIT).unwrap();
+    actions["actions"][0]["Edit"][field] = json!({"legacy_state":true});
+    assert!(matches!(
+        RegionMetaActionList::decode(&serde_json::to_vec(&actions).unwrap()),
+        Err(crate::error::Error::UnsupportedOperation { .. })
+    ));
+    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest[field] = json!({"legacy_state":true});
+    let checkpoint = json!({"last_version":12,"compacted_actions":1,"checkpoint":manifest});
+    assert!(matches!(
+        RegionCheckpoint::decode(&serde_json::to_vec(&checkpoint).unwrap()),
+        Err(crate::error::Error::UnsupportedOperation { .. })
+    ));
 }
