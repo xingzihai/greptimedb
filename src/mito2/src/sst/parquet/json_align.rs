@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use datafusion_common::cast_column;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
@@ -38,6 +39,7 @@ use crate::error::{
     CastColumnSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result, UnexpectedSnafu,
 };
 use crate::sst::parquet::Json2TargetLayout;
+use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
@@ -93,6 +95,7 @@ pub struct JsonSchemaAligner<S> {
     mode: ResolvedAlignMode,
     /// The cache for whether incoming batches already match output schema.
     is_schema_matched: Option<bool>,
+    metrics: Option<ParquetFetchMetrics>,
 }
 
 impl<S> JsonSchemaAligner<S>
@@ -133,7 +136,14 @@ where
             all_roots_present,
             mode,
             is_schema_matched: None,
+            metrics: None,
         })
+    }
+
+    /// Records alignment work after the inner stream has produced a batch.
+    pub(crate) fn with_metrics(mut self, metrics: Option<&ParquetFetchMetrics>) -> Self {
+        self.metrics = metrics.cloned();
+        self
     }
 }
 
@@ -157,13 +167,21 @@ where
                 if is_schema_matched {
                     Poll::Ready(Some(Ok(rb)))
                 } else {
-                    Poll::Ready(Some(align_projected_batch(
+                    let start = this.metrics.as_ref().map(|_| Instant::now());
+                    let result = align_projected_batch(
                         rb,
                         &this.output_schema,
                         &this.projected_root_presence,
                         this.expected_input_col_num,
                         &this.mode,
-                    )))
+                    );
+                    if let (Some(metrics), Some(start)) = (&this.metrics, start) {
+                        let elapsed = start.elapsed();
+                        let mut data = metrics.data.lock().unwrap_or_else(|err| err.into_inner());
+                        data.json_align_elapsed += elapsed;
+                        data.json_align_batches += 1;
+                    }
+                    Poll::Ready(Some(result))
                 }
             }
             Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
@@ -429,17 +447,27 @@ mod tests {
         .unwrap();
         let stream = stream::iter([Ok(input.clone())]);
 
+        let metrics = ParquetFetchMetrics::default();
         let mut aligner = JsonSchemaAligner::new(
             stream,
             vec![true, true],
             output_schema.clone(),
             AlignMode::AlignToSchema,
         )
-        .unwrap();
+        .unwrap()
+        .with_metrics(Some(&metrics));
         let output = aligner.next().await.unwrap().unwrap();
 
         assert_eq!(input, output);
         assert!(aligner.next().await.is_none());
+        assert_eq!(
+            metrics
+                .data
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .json_align_batches,
+            0
+        );
     }
 
     #[tokio::test]
@@ -453,13 +481,15 @@ mod tests {
         let input = RecordBatch::try_new(input_schema, vec![int_array([10, 20])]).unwrap();
         let stream = stream::iter([Ok(input)]);
 
+        let metrics = ParquetFetchMetrics::default();
         let mut aligner = JsonSchemaAligner::new(
             stream,
             vec![true, false, false],
             output_schema.clone(),
             AlignMode::AlignToSchema,
         )
-        .unwrap();
+        .unwrap()
+        .with_metrics(Some(&metrics));
         let output = aligner.next().await.unwrap().unwrap();
 
         assert_eq!(output_schema, output.schema());
@@ -479,6 +509,14 @@ mod tests {
         assert_eq!(output.num_rows(), output.column(1).null_count());
         assert_eq!(DataType::Int64, *output.column(2).data_type());
         assert_eq!(output.num_rows(), output.column(2).null_count());
+        assert_eq!(
+            metrics
+                .data
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .json_align_batches,
+            1
+        );
     }
 
     #[tokio::test]

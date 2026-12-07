@@ -360,7 +360,23 @@ pub fn build_sst_parquet_record_batch_stream(
             None
         };
         loop {
-            match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
+            let start = fetcher.fetch_metrics.as_ref().map(|_| Instant::now());
+            let result = decoder.try_decode();
+            if let (Some(metrics), Some(start)) = (&fetcher.fetch_metrics, start) {
+                let elapsed = start.elapsed();
+                let bytes = match &result {
+                    Ok(DecodeResult::Data(batch)) => batch
+                        .columns()
+                        .iter()
+                        .map(|array| array.get_buffer_memory_size() as u64)
+                        .sum(),
+                    _ => 0,
+                };
+                let mut data = metrics.data.lock().unwrap_or_else(|err| err.into_inner());
+                data.decode_elapsed += elapsed;
+                data.decoded_buffer_bytes += bytes;
+            }
+            match result.context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
                     let data = fetcher.fetch_bytes_with_cache(&ranges).await?;
                     decoder.push_ranges(ranges, data)

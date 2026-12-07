@@ -54,7 +54,7 @@ use serde_json::json;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::PRIMARY_KEY_ENCODING;
-use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScanner};
+use store_api::region_engine::{PrepareRequest, QueryScanContext, RegionEngine, RegionScanner};
 use store_api::region_request::{
     AddColumn, AlterKind, RegionAlterRequest, RegionBulkInsertsRequest, RegionCompactRequest,
     RegionOpenRequest, RegionPutRequest, RegionRequest, SetRegionOption,
@@ -1935,7 +1935,7 @@ async fn test_json_type_hint_pushdown_scanner_returns_batches() -> WhateverResul
         ..Default::default()
     };
     let scanner = engine.scanner(region_id, request).await?;
-    let Scanner::Seq(seq_scan) = &scanner else {
+    let Scanner::Seq(seq_scan) = scanner else {
         unreachable!();
     };
     // Verify the scan input only asks storage for field_0.a.x instead of the
@@ -1949,7 +1949,11 @@ async fn test_json_type_hint_pushdown_scanner_returns_batches() -> WhateverResul
     // The scanner should still return a valid RecordBatch in the requested logical projection.
     // Fields outside the pushed-down path are pruned from the returned JSON2 type and value.
 
-    let stream = scanner.scan().await?;
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let stream = seq_scan.scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)?;
     let batches = RecordBatches::try_collect(stream).await?;
     let expected = r#"
 +--------------+-------+
@@ -1960,6 +1964,21 @@ async fn test_json_type_hint_pushdown_scanner_returns_batches() -> WhateverResul
 +--------------+-------+
 "#;
     assert_eq!(batches.pretty_print()?, expected.trim());
+    let display = format!("{}", VerboseDisplay(seq_scan));
+    let json_start = display
+        .find('{')
+        .ok_or_else(|| "missing scanner details".to_string())?;
+    let details: serde_json::Value =
+        serde_json::from_str(&display[json_start..]).map_err(|e| e.to_string())?;
+    let fetch = &details["metrics_per_partition"][0]["metrics"]["fetch_metrics"];
+    assert!(fetch["decode_elapsed"].is_string(), "{display}");
+    assert!(
+        fetch["decoded_buffer_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{display}"
+    );
+    assert!(fetch["flat_convert_elapsed"].is_string(), "{display}");
 
     // A type hint only narrows a projected JSON2 root; it must not add an unprojected root.
     let request = ScanRequest {

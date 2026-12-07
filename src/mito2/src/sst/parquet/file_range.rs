@@ -195,9 +195,9 @@ impl FileRange {
             false
         };
 
+        let flat_row_group_reader =
+            FlatRowGroupReader::new(self.context.clone(), parquet_reader, fetch_metrics);
         let flat_prune_reader = if use_last_row_reader {
-            let flat_row_group_reader =
-                FlatRowGroupReader::new(self.context.clone(), parquet_reader);
             // Predicate prefiltering makes the input stream predicate-dependent, so cached
             // selector results are not reusable across queries with different filters.
             let cache_strategy = if self.context.reader_builder.has_predicate_prefilter() {
@@ -215,8 +215,6 @@ impl FileRange {
             );
             FlatPruneReader::new_with_last_row_reader(self.context.clone(), reader, skip_fields)
         } else {
-            let flat_row_group_reader =
-                FlatRowGroupReader::new(self.context.clone(), parquet_reader);
             FlatPruneReader::new_with_row_group_reader(
                 self.context.clone(),
                 flat_row_group_reader,

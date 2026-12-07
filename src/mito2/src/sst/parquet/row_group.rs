@@ -48,6 +48,17 @@ pub struct ParquetFetchMetricsData {
     pub store_fetch_elapsed: std::time::Duration,
     /// Total elapsed time for fetching row groups.
     pub total_fetch_elapsed: std::time::Duration,
+    /// Time inside parquet-rs try_decode, excluding byte fetches and downstream polling.
+    pub decode_elapsed: std::time::Duration,
+    /// Sum of Arrow buffer capacities in decoded batches before Mito projection.
+    /// Shared buffers can be counted in multiple batches.
+    pub decoded_buffer_bytes: u64,
+    /// Time in FlatReadFormat::convert_batch, after fetching and JSON schema alignment.
+    pub flat_convert_elapsed: std::time::Duration,
+    /// Time in align_projected_batch; excludes batches with matching schemas.
+    pub json_align_elapsed: std::time::Duration,
+    /// Number of batches that required the JSON schema alignment path.
+    pub json_align_batches: usize,
     /// Elapsed time for prefilter execution.
     pub prefilter_cost: std::time::Duration,
     /// Number of rows filtered out by prefiltering.
@@ -57,7 +68,12 @@ pub struct ParquetFetchMetricsData {
 impl ParquetFetchMetricsData {
     /// Returns true if the metrics are empty (contain no meaningful data).
     fn is_empty(&self) -> bool {
-        self.total_fetch_elapsed.is_zero() && self.prefilter_cost.is_zero()
+        self.total_fetch_elapsed.is_zero()
+            && self.prefilter_cost.is_zero()
+            && self.decode_elapsed.is_zero()
+            && self.decoded_buffer_bytes == 0
+            && self.json_align_batches == 0
+            && self.flat_convert_elapsed.is_zero()
     }
 }
 
@@ -88,6 +104,11 @@ impl std::fmt::Debug for ParquetFetchMetrics {
             write_cache_fetch_elapsed,
             store_fetch_elapsed,
             total_fetch_elapsed,
+            decode_elapsed,
+            decoded_buffer_bytes,
+            flat_convert_elapsed,
+            json_align_elapsed,
+            json_align_batches,
             prefilter_cost,
             prefilter_filtered_rows,
         } = *data;
@@ -148,6 +169,21 @@ impl std::fmt::Debug for ParquetFetchMetrics {
         if !store_fetch_elapsed.is_zero() {
             write!(f, ", \"store_fetch_elapsed\":\"{:?}\"", store_fetch_elapsed)?;
         }
+        if !decode_elapsed.is_zero() || decoded_buffer_bytes > 0 {
+            write!(
+                f,
+                ", \"decode_elapsed\":\"{decode_elapsed:?}\", \"decoded_buffer_bytes\":{decoded_buffer_bytes}"
+            )?;
+        }
+        if !flat_convert_elapsed.is_zero() {
+            write!(f, ", \"flat_convert_elapsed\":\"{flat_convert_elapsed:?}\"")?;
+        }
+        if json_align_batches > 0 {
+            write!(
+                f,
+                ", \"json_align_elapsed\":\"{json_align_elapsed:?}\", \"json_align_batches\":{json_align_batches}"
+            )?;
+        }
         if !prefilter_cost.is_zero() {
             write!(f, ", \"prefilter_cost\":\"{:?}\"", prefilter_cost)?;
         }
@@ -185,6 +221,11 @@ impl ParquetFetchMetrics {
             write_cache_fetch_elapsed,
             store_fetch_elapsed,
             total_fetch_elapsed,
+            decode_elapsed,
+            decoded_buffer_bytes,
+            flat_convert_elapsed,
+            json_align_elapsed,
+            json_align_batches,
             prefilter_cost,
             prefilter_filtered_rows,
         } = *other.data.lock().unwrap();
@@ -203,6 +244,11 @@ impl ParquetFetchMetrics {
         data.write_cache_fetch_elapsed += write_cache_fetch_elapsed;
         data.store_fetch_elapsed += store_fetch_elapsed;
         data.total_fetch_elapsed += total_fetch_elapsed;
+        data.decode_elapsed += decode_elapsed;
+        data.decoded_buffer_bytes += decoded_buffer_bytes;
+        data.flat_convert_elapsed += flat_convert_elapsed;
+        data.json_align_elapsed += json_align_elapsed;
+        data.json_align_batches += json_align_batches;
         data.prefilter_cost += prefilter_cost;
         data.prefilter_filtered_rows += prefilter_filtered_rows;
     }

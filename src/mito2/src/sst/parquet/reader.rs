@@ -1868,7 +1868,7 @@ impl RowGroupReaderBuilder {
                     build_ctx.fetch_metrics,
                 )
                 .await?;
-            return self.make_projected_stream(stream);
+            return self.make_projected_stream(stream, build_ctx.fetch_metrics);
         };
 
         let prefilter_start = Instant::now();
@@ -1889,12 +1889,13 @@ impl RowGroupReaderBuilder {
                 build_ctx.fetch_metrics,
             )
             .await?;
-        self.make_projected_stream(stream)
+        self.make_projected_stream(stream, build_ctx.fetch_metrics)
     }
 
     fn make_projected_stream(
         &self,
         stream: ProjectedRecordBatchStream,
+        metrics: Option<&ParquetFetchMetrics>,
     ) -> Result<ProjectedRecordBatchStream> {
         if !self.has_nested_projection && self.json2_rewrite_targets.is_empty() {
             return Ok(stream);
@@ -1914,6 +1915,7 @@ impl RowGroupReaderBuilder {
             self.output_schema.clone(),
             mode,
         )?
+        .with_metrics(metrics)
         .boxed())
     }
 
@@ -2466,7 +2468,11 @@ impl ParquetReader {
                 .await?;
             self.reader = Some(FlatPruneReader::new_with_row_group_reader(
                 self.context.clone(),
-                FlatRowGroupReader::new(self.context.clone(), parquet_reader),
+                FlatRowGroupReader::new(
+                    self.context.clone(),
+                    parquet_reader,
+                    Some(&self.fetch_metrics),
+                ),
                 skip_fields,
             ));
         }
@@ -2496,7 +2502,7 @@ impl ParquetReader {
                 .await?;
             Some(FlatPruneReader::new_with_row_group_reader(
                 context.clone(),
-                FlatRowGroupReader::new(context.clone(), parquet_reader),
+                FlatRowGroupReader::new(context.clone(), parquet_reader, Some(&fetch_metrics)),
                 skip_fields,
             ))
         } else {
@@ -2529,11 +2535,16 @@ pub(crate) struct FlatRowGroupReader {
     stream: ProjectedRecordBatchStream,
     /// Cached sequence array to override sequences.
     override_sequence: Option<ArrayRef>,
+    metrics: Option<ParquetFetchMetrics>,
 }
 
 impl FlatRowGroupReader {
     /// Creates a new flat reader from file range.
-    pub(crate) fn new(context: FileRangeContextRef, stream: ProjectedRecordBatchStream) -> Self {
+    pub(crate) fn new(
+        context: FileRangeContextRef,
+        stream: ProjectedRecordBatchStream,
+        metrics: Option<&ParquetFetchMetrics>,
+    ) -> Self {
         // The batch length from the reader should be less than or equal to DEFAULT_READ_BATCH_SIZE.
         let override_sequence = context
             .read_format()
@@ -2543,6 +2554,7 @@ impl FlatRowGroupReader {
             context,
             stream,
             override_sequence,
+            metrics: metrics.cloned(),
         }
     }
 
@@ -2552,10 +2564,19 @@ impl FlatRowGroupReader {
             Some(batch_result) => {
                 let record_batch = batch_result?;
 
+                let start = self.metrics.as_ref().map(|_| Instant::now());
                 let record_batch = self
                     .context
                     .read_format()
                     .convert_batch(record_batch, self.override_sequence.as_ref())?;
+                if let (Some(metrics), Some(start)) = (&self.metrics, start) {
+                    let elapsed = start.elapsed();
+                    metrics
+                        .data
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .flat_convert_elapsed += elapsed;
+                }
                 Ok(Some(record_batch))
             }
             None => Ok(None),
@@ -3929,12 +3950,13 @@ mod tests {
         let arrow_metadata =
             ArrowReaderMetadata::try_new(Arc::new(parquet_meta), ArrowReaderOptions::new())
                 .map_err(|e| e.to_string())?;
+        let metrics = ParquetFetchMetrics::default();
         let fetcher = SstParquetRangeFetcher::new(
             file_handle.file_id(),
             file_path.clone(),
             object_store,
             CacheStrategy::Disabled,
-            None,
+            Some(metrics.clone()),
         );
         let mut stream = build_sst_parquet_record_batch_stream(
             arrow_metadata,
@@ -3959,6 +3981,16 @@ mod tests {
 +-------------+
 "#;
         assert_eq!(batch.pretty_print(), expected.trim());
+        let merged = ParquetFetchMetrics::default();
+        merged.merge_from(&metrics);
+        let details: serde_json::Value =
+            serde_json::from_str(&format!("{merged:?}")).map_err(|e| e.to_string())?;
+        assert_eq!(
+            details["decoded_buffer_bytes"].as_u64(),
+            Some(batch.column(0).get_buffer_memory_size() as u64)
+        );
+        assert_ne!(details["decode_elapsed"].as_str(), Some("0ns"));
+        assert!(details["decode_elapsed"].is_string());
         Ok(())
     }
 
