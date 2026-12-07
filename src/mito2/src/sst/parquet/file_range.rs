@@ -30,6 +30,7 @@ use datatypes::schema::Schema;
 use mito_codec::row_converter::PrimaryKeyCodec;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
 use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
@@ -50,6 +51,7 @@ use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, sequence_column_index,
     time_index_column_index,
 };
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
@@ -81,6 +83,31 @@ pub(crate) fn row_group_contains_delete(
         .map(|min_op_type| min_op_type == OpType::Delete as i32)
         .ok()
         .context(DecodeStatsSnafu { file_path })
+}
+
+/// The greatest physical row sequence `parquet_meta` states for the file's rows, `None` when the
+/// footer proves none.
+///
+/// The value comes from the row-group statistics of the `__sequence` column, which a writer keeps
+/// for that column even when it disables the statistics of a large value column. A file without
+/// the column, a row group that states no statistics for it, and a file whose column states
+/// nothing but zeros (the numbering of a writer that predates it, [`need_override_sequence`])
+/// all prove no boundary.
+pub(crate) fn footer_max_sequence(parquet_meta: &ParquetMetaData) -> Option<u64> {
+    let num_columns = parquet_meta.file_metadata().schema_descr().num_columns();
+    if num_columns < FIXED_POS_COLUMN_NUM || need_override_sequence(parquet_meta) {
+        return None;
+    }
+    let sequence_pos = sequence_column_index(num_columns);
+    let mut bound = None;
+    for row_group in parquet_meta.row_groups() {
+        let Some(Statistics::Int64(stats)) = row_group.column(sequence_pos).statistics() else {
+            return None;
+        };
+        let max = u64::try_from(*stats.max_opt()?).ok()?;
+        bound = Some(bound.map_or(max, |current: u64| current.max(max)));
+    }
+    bound
 }
 
 /// A range of a parquet SST. Now it is a row group.
@@ -237,6 +264,12 @@ impl FileRange {
     /// Returns the file handle of the file range.
     pub(crate) fn file_handle(&self) -> &FileHandle {
         self.context.reader_builder.file_handle()
+    }
+
+    /// The greatest physical row sequence the footer this range was opened with states
+    /// ([`footer_max_sequence`]).
+    pub(crate) fn footer_max_sequence(&self) -> Option<u64> {
+        footer_max_sequence(self.context.reader_builder.parquet_metadata())
     }
 }
 
@@ -964,9 +997,71 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::value::Value;
     use mito_codec::row_converter::SparsePrimaryKeyCodec;
-
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::schema::types::ColumnPath;
     use partition::expr::col as partition_col;
     use store_api::metadata::RegionMetadataBuilder;
+
+    /// The footer of a four-column file whose `__sequence` column holds `sequences`, with its
+    /// statistics in the `statistics` state.
+    fn footer_with_sequences(sequences: &[i64], statistics: EnabledStatistics) -> ParquetMetaData {
+        use bytes::Bytes;
+        use datatypes::arrow::array::Int64Array;
+        use datatypes::arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::properties::WriterProperties;
+
+        let rows = sequences.len();
+        let column = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let ones = vec![1_i64; rows];
+        let zeros = vec![0_i64; rows];
+        let batch = RecordBatch::try_from_iter([
+            ("tag_0", column(&ones)),
+            ("ts", column(&ones)),
+            ("__sequence", column(sequences)),
+            ("__op_type", column(&zeros)),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_column_statistics_enabled(
+                ColumnPath::new(vec!["__sequence".to_string()]),
+                statistics,
+            )
+            .build();
+
+        let mut buffer = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer)).unwrap();
+        reader.metadata().as_ref().clone()
+    }
+
+    #[test]
+    fn test_footer_max_sequence_states_the_greatest_number_the_column_holds() {
+        assert_eq!(
+            Some(3),
+            footer_max_sequence(&footer_with_sequences(&[1, 2, 3], EnabledStatistics::Chunk)),
+            "the greatest number of the column is the boundary the file ends at"
+        );
+    }
+
+    #[test]
+    fn test_footer_max_sequence_states_no_boundary_it_cannot_prove() {
+        assert_eq!(
+            None,
+            footer_max_sequence(&footer_with_sequences(&[0, 0, 0], EnabledStatistics::Chunk)),
+            "a column that states nothing but zeros carries no allocator numbering"
+        );
+        assert_eq!(
+            None,
+            footer_max_sequence(&footer_with_sequences(&[1, 2, 3], EnabledStatistics::None)),
+            "a column without statistics states no number"
+        );
+    }
 
     fn new_test_range_base(filters: Vec<SimpleFilterContext>) -> RangeBase {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());

@@ -13,9 +13,12 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::Rows;
+use common_recordbatch::adapter::PieceWatermark;
+use datafusion_expr::{col, lit};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, SetRegionOption};
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
@@ -1519,6 +1522,87 @@ async fn test_full_round_reads_and_reports_a_creator_without_cursor() {
         "the round states what each side committed — the holder's own clock advanced to 3 when the \
          adoption was applied — and the boundary the creator's file ends at, so the next round has \
          a cursor of both"
+    );
+}
+
+/// The number a row carries is the one the footer of its file states, not the barrier the holder
+/// admitted that file at: a full round reports the boundary its creator's file ends at, so the
+/// next round's cursor starts where those rows stop instead of below every one of them.
+#[tokio::test]
+async fn test_full_round_reports_an_adopted_file_by_its_footer_sequence() {
+    let mut env = TestEnv::with_prefix("test_full_round_adopted_footer").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+
+    // Three rows their creator numbered 1, 2 and 3, moved to a holder that numbered nothing yet.
+    let source_file = build_source_file(&engine, creator, 3).await;
+    create_target(&engine, holder).await;
+    adopt_file(&engine, holder, source_file).await;
+    let adopted = only_file(&engine, holder);
+    assert_eq!(
+        Some(NonZeroU64::new(1).unwrap()),
+        adopted.sequence,
+        "the holder admits the file at its own first barrier, which is no number of its creator"
+    );
+
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (2_000, 3)],
+        scan_row_sequences(&engine, holder, request.clone()).await,
+        "the round delivers every row the file holds"
+    );
+
+    let watermarks = scan_piece_watermarks(&engine, holder, request).await;
+    assert_eq!(
+        Some(3),
+        watermarks
+            .iter()
+            .find(|watermark| watermark.creator == creator.as_u64())
+            .map(|watermark| watermark.seq_h),
+        "the round states the boundary the creator's footer ends at, not the barrier of 1 the \
+         holder admitted the file at: {watermarks:?}"
+    );
+}
+
+/// A round proves a creator's boundary from a file it read, and from nothing else: a file the
+/// round pruned before opening it states no number, so its creator is left unstated rather than
+/// signed at the barrier the holder admitted the file at.
+#[tokio::test]
+async fn test_full_round_does_not_state_a_creator_whose_file_it_pruned() {
+    let mut env = TestEnv::with_prefix("test_full_round_pruned_creator_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+
+    let source_file = build_source_file(&engine, creator, 3).await;
+    create_target(&engine, holder).await;
+    adopt_file(&engine, holder, source_file).await;
+
+    // No row of the file holds the tag the round asks for, so its ranges are pruned unread.
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        filters: vec![col("tag_0").eq(lit("9"))],
+        ..Default::default()
+    };
+    assert!(
+        scan_row_sequences(&engine, holder, request.clone())
+            .await
+            .is_empty(),
+        "the round delivers no row of the file"
+    );
+
+    let watermarks = scan_piece_watermarks(&engine, holder, request).await;
+    assert!(
+        !watermarks
+            .iter()
+            .any(|watermark| watermark.creator == creator.as_u64()),
+        "a round that never read the file states nothing of its creator: {watermarks:?}"
     );
 }
 

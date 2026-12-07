@@ -20,6 +20,7 @@ pub(crate) use aggr::StatisticsSplitPlan;
 pub use aggr::overlap as metadata_aggr_overlap;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::{BitAnd, BitOrAssign};
@@ -99,7 +100,7 @@ use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, RecordBatch};
 use crate::region::options::MergeMode;
 use crate::region::version::VersionRef;
-use crate::sst::file::{FileHandle, RowSequenceProvenance};
+use crate::sst::file::{FileHandle, RegionFileId, RowSequenceProvenance};
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierBuilder, BloomFilterIndexApplierRef,
 };
@@ -1603,6 +1604,11 @@ pub struct ScanInput {
     /// The compiled row selectors of the pieces this read reports, shared by every range reader
     /// that reports into this input.
     piece_selectors: Arc<Mutex<PieceSelectors>>,
+    /// The greatest physical row sequence the footer of each file this scan opened states, by file
+    /// id ([`crate::sst::parquet::file_range::footer_max_sequence`]), shared by every range reader
+    /// of this input. A file this scan never opened, or one whose footer states no number, is
+    /// absent: it proves no boundary.
+    opened_footer_sequences: Arc<Mutex<HashMap<RegionFileId, u64>>>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
@@ -1695,6 +1701,7 @@ impl ScanInput {
             report_bound: self.report_bound,
             committed_sequence: self.committed_sequence,
             piece_selectors: self.piece_selectors.clone(),
+            opened_footer_sequences: self.opened_footer_sequences.clone(),
             piece_watermarks: self.piece_watermarks.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
@@ -1750,6 +1757,7 @@ impl ScanInput {
                 report_bound: None,
                 committed_sequence: 0,
                 piece_selectors: Arc::new(Mutex::new(PieceSelectors::default())),
+                opened_footer_sequences: Arc::new(Mutex::new(HashMap::new())),
                 piece_watermarks: Arc::new(PieceWatermarkAccumulator::new(scanned_region)),
                 compaction: false,
                 compaction_read_parallelism: 1,
@@ -2660,10 +2668,10 @@ impl ScanInput {
     ///   numbers it has written, because the rows committed into the range after this round would
     ///   then be skipped;
     /// * a piece of another creator without one was read to the greatest sequence the files of
-    ///   that creator here state
-    ///   ([`FileMeta::sequence`](crate::sst::file::FileMeta::sequence)), which is the boundary
-    ///   the holder covered of that creator's domain. A creator that left no such file here, or
-    ///   a file that states no sequence, proves no boundary and is left unstated;
+    ///   that creator here state in the statistics of their `__sequence` column, which is the
+    ///   boundary the holder covered of that creator's domain. A creator that left no such file
+    ///   here, a file this read never opened, and a file whose statistics state no number all
+    ///   prove no boundary and are left unstated;
     /// * a piece whose proven boundary sits below its own cursor proves nothing above what the
     ///   caller has consumed already, and is left unstated;
     /// * a holder whose own numbering the request names no piece of read its whole domain, which
@@ -2731,8 +2739,8 @@ impl ScanInput {
             );
             let identity = partition_identity(held.as_ref())?;
             let bound = covered.entry((creator, identity)).or_insert(Some(0));
-            *bound = match (*bound, meta.sequence) {
-                (Some(current), Some(sequence)) => Some(current.max(sequence.get())),
+            *bound = match (*bound, self.footer_sequence(file)) {
+                (Some(current), Some(sequence)) => Some(current.max(sequence)),
                 _ => None,
             };
         }
@@ -2767,10 +2775,36 @@ impl ScanInput {
             if domains_are_disjoint(domain, held.as_ref()) {
                 continue;
             }
-            let sequence = meta.sequence?.get();
+            let sequence = self.footer_sequence(file)?;
             bound = Some(bound.map_or(sequence, |current| current.max(sequence)));
         }
         bound
+    }
+
+    /// The greatest physical row sequence the footer of `file` stated when this scan opened it,
+    /// `None` when the scan never opened it or its footer states none.
+    ///
+    /// The footer is the only statement of the numbers a file carries:
+    /// [`FileMeta::sequence`](crate::sst::file::FileMeta::sequence) is the holder's admission
+    /// barrier, which another creator's clock does not share.
+    fn footer_sequence(&self, file: &FileHandle) -> Option<u64> {
+        self.opened_footer_sequences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&file.file_id())
+            .copied()
+    }
+
+    /// Records the greatest physical row sequence the footer of `file` states, as the reader found
+    /// it when it opened the file. A file whose footer states none is left unrecorded.
+    pub(crate) fn record_footer_sequence(&self, file: &FileHandle, max_sequence: Option<u64>) {
+        let Some(max_sequence) = max_sequence else {
+            return;
+        };
+        self.opened_footer_sequences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(file.file_id(), max_sequence);
     }
 
     /// The expression the piece `identity` names, `None` for the region's whole value domain.

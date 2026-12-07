@@ -1621,6 +1621,11 @@ pub fn build_flat_file_range_scan_stream(
             ..Default::default()
         };
         for range in ranges {
+            // The numbers a file carries are what its footer states; the handle only states when
+            // the holder admitted it.
+            stream_ctx
+                .input
+                .record_footer_sequence(range.file_handle(), range.footer_max_sequence());
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
                 .flat_reader(
