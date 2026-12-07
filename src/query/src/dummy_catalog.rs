@@ -464,9 +464,24 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
 
     let apply_incremental = flow_extensions.validate_for_scan(region_id)?;
 
-    // A region's own memtables and files carry numbers this region allocated, but a region-level
-    // bound cannot tell which piece a row belongs to, so it starts after the least advanced one.
-    let memtable_min_sequence = if apply_incremental {
+    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
+    // carries row sequences, so it must not opt into a physical-sequence read. A round that states
+    // no incremental mode is a full or bootstrap one: whatever it states about pieces only decides
+    // how each delivered row is reported, and a round that states none still reports what the
+    // engine derives from the rows it delivers — so the opt-in itself is the whole request, and
+    // there is no stated bound for it to apply.
+    let read_row_sequence = match flow_extensions.incremental_mode {
+        Some(mode) => {
+            apply_incremental && flow_extensions.read_row_sequence && mode.reads_row_sequence()
+        }
+        None => flow_extensions.read_row_sequence,
+    };
+
+    // A physical piece read bounds each region's rows by the pieces its payload states, so it
+    // states no region-level floor: the engine bounds a memtable by the pieces this region
+    // allocated, and a region-level number would bound a file by an admission barrier instead of
+    // by the piece each row belongs to.
+    let memtable_min_sequence = if apply_incremental && !read_row_sequence {
         flow_extensions.region_cursor(region_id.as_u64())
     } else {
         None
@@ -1654,6 +1669,30 @@ mod tests {
         assert!(request.skip_sst_files);
         assert!(!request.exact_sequence_range);
         assert_eq!(request.memtable_min_sequence, Some(55));
+    }
+
+    /// A full or bootstrap round states no cursor at all, and a source that proves the physical
+    /// sequence is still read that way: the pieces the round reports are the ones it covers, which
+    /// the engine derives from the rows it delivers. Requiring a payload here would leave such a
+    /// round reporting nothing, and the next delta without the cursors it needs.
+    #[test]
+    fn test_scan_request_from_a_full_round_opt_in_without_cursors_reads_the_physical_sequence() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (FLOW_RETURN_REGION_SEQ.to_string(), "true".to_string()),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(!request.exact_sequence_range);
+        assert!(!request.piece_fenced);
+        assert_eq!(request.creator_cursor_shards, None);
+        assert!(request.snapshot_on_scan);
+        assert_eq!(request.memtable_min_sequence, None);
     }
 
     /// A sink scan keeps behaving like a plain read, piece cursors included, and a piece payload

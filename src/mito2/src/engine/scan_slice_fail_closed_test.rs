@@ -1573,3 +1573,134 @@ async fn test_full_round_reads_rows_below_a_stated_cursor() {
          it was given, and the holder's own domain states what it committed"
     );
 }
+
+/// A round that states its pieces only to report what it delivers bounds no row by them, so a file
+/// whose numbers no cursor can bound is still readable: it delivers every row its filters select.
+/// The same table read as an exact delta has no way to say which of a substituted file's rows a
+/// cursor already consumed, and keeps refusing it.
+#[tokio::test]
+async fn test_report_only_round_reads_a_file_that_states_a_cut() {
+    let mut env = TestEnv::with_prefix("test_report_only_round_substituted_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    // A creator's file whose numbers 1 and 2 may be values a writer substituted.
+    let source_file = build_source_file(&engine, source, 3).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, with_substituted_cut(source_file, 2)).await;
+
+    let full_round = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        creator_cursor_shards: cursor_of(target, 0),
+        ..Default::default()
+    };
+    assert_eq!(
+        vec![(0, 1), (1000, 2), (2000, 3)],
+        scan_row_sequences(&engine, target, full_round).await,
+        "a round that bounds no row by its pieces reports the rows a substituted file holds"
+    );
+
+    let err = scan_error(
+        &engine,
+        target,
+        piece_scan(source, vec![whole_domain_shard(0).with_until(2)], 0, 2),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. })
+            && err.to_string().contains("up to 2"),
+        "the exact read of the same file is still refused for the cut it states: {err}"
+    );
+}
+
+/// The same for a file that proves nothing about its numbers — the bytes a legacy import or a
+/// pre-option flush leaves — read by a round that states no cursor shard at all.
+#[tokio::test]
+async fn test_report_only_round_reads_a_file_without_a_proof() {
+    let mut env = TestEnv::with_prefix("test_report_only_round_unproved_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 3).await;
+    test_util::flush_region(&engine, region, None).await;
+    withdraw_row_sequence_proof(&engine, region);
+
+    let full_round = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        vec![(0, 1), (1000, 2), (2000, 3)],
+        scan_row_sequences(&engine, region, full_round).await,
+        "a round that states no shard reads the rows of a file it cannot bound"
+    );
+
+    let err = scan_error(
+        &engine,
+        region,
+        piece_scan(region, vec![whole_domain_shard(3)], 3, 20),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. })
+            && err
+                .to_string()
+                .contains("cannot prove that its bytes carry the numbers"),
+        "the exact read of the same file is still refused for the proof it states: {err}"
+    );
+}
+
+/// A round that states no cursor shard reads every row and reports the domains it covered: the
+/// whole domain of its own numbering up to what it committed, and the creator of every file it
+/// read from. Without them the next delta has no cursor to start from.
+#[tokio::test]
+async fn test_full_round_without_a_cursor_map_reports_the_domains_it_read() {
+    let mut env = TestEnv::with_prefix("test_full_round_without_cursor_map").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file_at(&engine, other, "1", 10, 13).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (10_000, 1), (11_000, 2), (12_000, 3),],
+        scan_row_sequences(&engine, region, request.clone()).await,
+        "a round with no shard map reads every row its filters select"
+    );
+
+    let committed = engine.get_committed_sequence(region).await.unwrap();
+    let watermarks = scan_piece_watermarks(&engine, region, request).await;
+    assert_eq!(
+        Some(&PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: committed,
+        }),
+        watermarks
+            .iter()
+            .find(|watermark| watermark.creator == region.as_u64()),
+        "the round states the whole domain of its own numbering up to what it committed"
+    );
+    assert!(
+        watermarks
+            .iter()
+            .any(|watermark| watermark.creator == other.as_u64()),
+        "the round states the creator of the file it read from, so the next delta has a cursor of \
+         it: {watermarks:?}"
+    );
+}

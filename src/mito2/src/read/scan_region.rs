@@ -485,8 +485,10 @@ impl ScanRegion {
     ///
     /// Six checks happen here, before any file is pruned or any row is read:
     ///
-    /// 1. a physical-sequence read must state at least one shard: a map that names no region
-    ///    bounds no file, so it cannot tell which rows the caller already consumed;
+    /// 1. a physical-sequence read that bounds rows by its shards must state at least one: a map
+    ///    that names no region bounds no file, so it cannot tell which rows the caller already
+    ///    consumed. A read that states its pieces only to report what it delivers bounds no row
+    ///    and needs no shard, so it states nothing and reports what it read;
     /// 2. a shard must state the region its numbers were allocated by, and it must be the region
     ///    the map files it under: a sequence is only meaningful in its own creator's clock, so a
     ///    map that says both differently bounds no row;
@@ -513,17 +515,19 @@ impl ScanRegion {
         &self,
         sequence_range: Option<SequenceRange>,
     ) -> Result<Option<CreatorCursorShards>> {
-        let Some(shards) = self.request.creator_cursor_shards.clone() else {
-            if self.request.read_row_sequence {
-                return SequenceRangeUnsupportedSnafu {
-                    region_id: self.region_id(),
-                    min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
-                    max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
-                    reason: "a physical-sequence read states no cursor shard, so it cannot tell \
-                             which rows it already consumed"
-                        .to_string(),
-                }
-                .fail();
+        let shards = self.request.creator_cursor_shards.clone();
+        let states_no_shard = shards.as_ref().is_none_or(|shards| shards.is_empty());
+        if self.request.read_row_sequence && states_no_shard {
+            if self.pieces_report_only() {
+                return Ok(None);
+            }
+            return SequenceRangeUnsupportedSnafu {
+                region_id: self.region_id(),
+                min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                reason: "a physical-sequence read states no cursor shard, so it cannot tell \
+                         which rows it already consumed"
+                    .to_string(),
             }
             return Ok(None);
         };
@@ -549,6 +553,9 @@ impl ScanRegion {
             max: own_upper,
         }) = sequence_range
         else {
+            if self.pieces_report_only() {
+                return Ok(None);
+            }
             return SequenceRangeUnsupportedSnafu {
                 region_id: self.region_id(),
                 min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
@@ -3431,6 +3438,12 @@ fn stated_domain(shard: &CursorShard) -> Option<&str> {
 /// encoding has no physical maximum a cursor bounds, so pruning it by its barrier or
 /// filtering its rows by it would report an empty or a partial success.
 ///
+/// Only a read that limits rows by the sequence runs that gate — the exact `(C, H]` delta and
+/// a fence. A round that states its pieces only to report what it delivers bounds no row by
+/// them ([`ScanRegion::pieces_report_only`]): it reads every row its filters select, so a file
+/// whose encoded numbers it cannot bound is still readable, and the gate below would otherwise
+/// refuse a round that only files its delivered rows under the pieces they belong to.
+///
 /// A file that states a substitution bound proves the opposite: some of its numbers may be
 /// values a writer substituted, so the exact read has no way to say which of its rows a piece
 /// cursor already consumed. It is refused rather than served as a look-alike, and the refusal
@@ -3457,6 +3470,10 @@ pub(crate) fn exact_sequence_range(
     let mut check_capability = request.exact_sequence_range && min.is_some();
     let sst_min_sequence = request.sst_min_sequence.and_then(NonZeroU64::new);
     let physical_read = request.read_row_sequence;
+    // Whether the rows of a file are bounded by the sequence at all: an exact delta is, and so
+    // is a fence, while a round that states its pieces only to report what it delivers reads
+    // every row its filters select.
+    let bounds_rows_by_sequence = request.exact_sequence_range || request.piece_fenced;
     let mut files = Vec::new();
     let mut files_allow_exact_range = true;
 
@@ -3468,12 +3485,12 @@ pub(crate) fn exact_sequence_range(
         .filter(|file| file_in_range(file, &time_range))
     {
         let meta = file.meta_ref();
-        // The single proof gate of a physical-sequence read: it runs for every file the time
-        // range selects, before a barrier prunes it or a creator cursor bounds a row of it. A
-        // file that proves nothing is not the same as a file that proves no substitution: its
-        // bytes are unproved, so neither its barrier nor its rows can be bounded and the read
-        // fails closed.
-        if physical_read {
+        // The single proof gate of a read that bounds rows by the sequence: it runs for every
+        // file the time range selects, before a barrier prunes it or a creator cursor bounds a
+        // row of it. A file that proves nothing is not the same as a file that proves no
+        // substitution: its bytes are unproved, so neither its barrier nor its rows can be
+        // bounded and the read fails closed.
+        if physical_read && bounds_rows_by_sequence {
             match meta.physical_row_sequence_proof() {
                 Some(RowSequenceProvenance::Original) => {}
                 Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => {

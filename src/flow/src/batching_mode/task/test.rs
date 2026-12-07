@@ -3352,9 +3352,11 @@ async fn test_full_round_states_the_pieces_the_execution_reports() {
 }
 
 /// The round a flow starts a task with, and the round it comes back to when the previous one
-/// reported nothing: there is no piece to name a row by, so the round keeps reading without one.
+/// reported nothing: there is no piece to name a row by, so the round states no cursor. A capable
+/// source is still read by its row sequences, so the boundaries this round covers reach the next
+/// delta instead of the one after it.
 #[tokio::test]
-async fn test_full_round_without_reported_pieces_states_no_cursor() {
+async fn test_full_round_without_reported_pieces_reads_the_physical_sequence() {
     let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
         "SELECT number, ts FROM numbers_with_ts",
         "numbers_with_ts",
@@ -3370,10 +3372,14 @@ async fn test_full_round_without_reported_pieces_states_no_cursor() {
         })));
 
     assert_eq!(
-        vec![("flow.return_region_seq", "true".to_string())],
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+        ],
         task.build_flow_query_extensions(false, false)
             .await
-            .unwrap()
+            .unwrap(),
+        "a full round with no piece to name is still read by its row sequences"
     );
 }
 

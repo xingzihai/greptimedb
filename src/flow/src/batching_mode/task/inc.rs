@@ -321,7 +321,42 @@ impl BatchingTask {
             };
             extensions.push((FLOW_SINK_TABLE_ID, sink_table_id.to_string()));
             extensions.push((FLOW_INCREMENTAL_MODE, incremental_mode.to_string()));
-            extensions.push((FLOW_INCREMENTAL_AFTER_SEQS, checkpoints_json));
+            let piece_payload = if capable {
+                // A physical piece read is the only read that bounds a file another region
+                // adopted by the pieces its holders state; a region-level number cannot.
+                self.piece_cursor_payload(&checkpoints)?
+            } else {
+                None
+            };
+            let after_seqs = match piece_payload {
+                Some(payload) => {
+                    extensions.push((FLOW_READ_ROW_SEQUENCE, "true".to_string()));
+                    payload
+                }
+                None => serde_json::to_string(&checkpoints).map_err(|err| {
+                    UnexpectedSnafu {
+                        reason: format!("Failed to serialize checkpoint map: {err}"),
+                    }
+                    .build()
+                })?,
+            };
+            extensions.push((FLOW_INCREMENTAL_AFTER_SEQS, after_seqs));
+            return Ok(extensions);
+        }
+
+        // A full or bootstrap round reads every row its windows select, so it states no cursor of
+        // its own. Its pieces only name what it delivers — which is how a creator that reaches the
+        // round solely through an adopted file gets into the map the next delta reads with.
+        //
+        // The physical read does not depend on stating them: a capable source is read by its row
+        // sequences so the round reports the boundaries it covered, and a round with no piece to
+        // name yet — a bootstrap, or a task restored with no map — still reports the ones the
+        // engine can derive from the rows it delivers.
+        if self.proves_physical_sequence_read().await? {
+            extensions.push((FLOW_READ_ROW_SEQUENCE, "true".to_string()));
+            if let Some(payload) = self.full_round_piece_payload().await? {
+                extensions.push((FLOW_INCREMENTAL_AFTER_SEQS, payload));
+            }
         }
 
         Ok(extensions)
@@ -348,11 +383,10 @@ impl BatchingTask {
     /// The round states no cursor: the pieces bound no row, they name the piece each delivered row
     /// belongs to, and they are the previous round's map without the region-level checkpoints
     /// beside it. A round that reported nothing states nothing — there is no piece to name a row
-    /// by, and a payload naming no region is refused rather than read as a bound.
+    /// by, and a payload naming no region is refused rather than read as a bound. Such a round is
+    /// still read by its row sequences when the source proves them; the caller decides that, not
+    /// this payload.
     async fn full_round_piece_payload(&self) -> Result<Option<String>, Error> {
-        if !self.proves_physical_sequence_read().await? {
-            return Ok(None);
-        }
         self.piece_cursor_payload(&BTreeMap::new())
     }
 
