@@ -312,10 +312,14 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         let Some(json) = curr.as_struct_opt() else {
             return exec_err!("unknown JSON array datatype: {}", curr.data_type());
         };
-        let Some(sub_json) = json.column_by_name(segment.as_ref()) else {
+        let Some((index, _)) = json.fields().find(segment) else {
             return Ok(new_null_array(with_type, array.len()));
         };
-        curr = sub_json.clone();
+        curr = if matches!(with_type, DataType::Dictionary(_, _)) && json.null_count() != 0 {
+            json.flatten().1[index].clone()
+        } else {
+            json.column(index).clone()
+        };
     }
 
     if curr.data_type() == with_type {

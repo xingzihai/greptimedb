@@ -65,6 +65,15 @@ impl JsonArray<'_> {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 Value::String(string_array_value(array, i).to_string())
             }
+            DataType::Dictionary(key, value)
+                if **key == DataType::Int32 && **value == DataType::Utf8 =>
+            {
+                let dict = array.as_dictionary::<Int32Type>();
+                return match dict.key(i) {
+                    Some(index) => JsonArray::from(dict.values()).try_get_value(index),
+                    None => Ok(Value::Null),
+                };
+            }
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                 let bytes = binary_array_value(array, i);
                 decode_json_variant(bytes).map_err(|error| InvalidJsonbSnafu { error }.build())?
@@ -229,6 +238,10 @@ impl JsonArray<'_> {
             return Ok(self.inner.clone());
         }
 
+        if let DataType::Dictionary(_, values) = target {
+            let values = self.project_to(values)?;
+            return cast(&values, target).context(ArrowComputeSnafu);
+        }
         match (self.inner.data_type(), target) {
             (DataType::Struct(_), DataType::Struct(target_fields)) => {
                 let struct_array = self.inner.as_struct();
@@ -332,6 +345,11 @@ fn can_fast_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
 }
 
 fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRef> {
+    // JSON coercion operates on logical values. Encode dictionary leaves after coercion.
+    if let Some(plain) = plain_string_layout(to_type) {
+        let array = project_json_values(values, &plain)?;
+        return cast(&array, to_type).context(ArrowComputeSnafu);
+    }
     let concrete_type = ConcreteDataType::from_arrow_type(to_type);
     let mut builder = concrete_type.create_mutable_vector(values.len());
     for value in values {
@@ -339,6 +357,27 @@ fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRe
         builder.try_push_value_ref(&value.as_value_ref())?;
     }
     Ok(builder.to_vector().to_arrow_array())
+}
+
+fn plain_string_layout(target: &DataType) -> Option<DataType> {
+    match target {
+        DataType::Dictionary(key, value)
+            if **key == DataType::Int32 && **value == DataType::Utf8 =>
+        {
+            Some(DataType::Utf8View)
+        }
+        DataType::Struct(fields) => {
+            let mut plain = None;
+            for (index, field) in fields.iter().enumerate() {
+                if let Some(ty) = plain_string_layout(field.data_type()) {
+                    plain.get_or_insert_with(|| fields.to_vec())[index] =
+                        Arc::new(field.as_ref().clone().with_data_type(ty));
+                }
+            }
+            plain.map(|fields| DataType::Struct(fields.into()))
+        }
+        _ => None,
+    }
 }
 
 impl<'a> From<&'a ArrayRef> for JsonArray<'a> {

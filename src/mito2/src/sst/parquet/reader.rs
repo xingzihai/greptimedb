@@ -22,6 +22,7 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
+use arrow_schema::{DataType as ArrowType, FieldRef};
 use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
 use common_telemetry::{debug, error, tracing, warn};
@@ -141,6 +142,50 @@ fn apply_json2_rewrite_targets(
     }
     schema.fields = fields.into();
     Ok(Arc::new(schema))
+}
+
+/// Keep the entire Parquet schema for the hint, including unprojected sibling fields.
+fn dictionary_read_schema(source: &SchemaRef, target: &SchemaRef) -> Option<SchemaRef> {
+    fn update(field: &FieldRef, target: &Field) -> Option<FieldRef> {
+        let ty = match (field.data_type(), target.data_type()) {
+            (source, dict @ ArrowType::Dictionary(_, _)) if source.is_string() => dict.clone(),
+            (ArrowType::Struct(children), ArrowType::Struct(requested)) => {
+                let mut changed = false;
+                let fields = children
+                    .iter()
+                    .map(|child| {
+                        if let Some(updated) = requested
+                            .find(child.name())
+                            .and_then(|(_, t)| update(child, t))
+                        {
+                            changed = true;
+                            updated
+                        } else {
+                            child.clone()
+                        }
+                    })
+                    .collect();
+                if !changed {
+                    return None;
+                }
+                ArrowType::Struct(fields)
+            }
+            _ => return None,
+        };
+        Some(Arc::new(field.as_ref().clone().with_data_type(ty)))
+    }
+    let mut fields = None;
+    for requested in target.fields() {
+        if is_json2_extension_type(requested)
+            && let Some((index, field)) = source.fields().find(requested.name())
+            && let Some(updated) = update(field, requested)
+        {
+            fields.get_or_insert_with(|| source.fields.to_vec())[index] = updated;
+        }
+    }
+    let mut schema = source.as_ref().clone();
+    schema.fields = fields?.into();
+    Some(Arc::new(schema))
 }
 
 fn should_read_pk_as_binary_with_limit(
@@ -595,7 +640,9 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if !read_format
+        if let Some(schema) = dictionary_read_schema(&file_schema, &output_schema) {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if !read_format
             .arrow_schema()
             .fields()
             .iter()

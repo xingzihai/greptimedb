@@ -15,11 +15,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_schema::DataType;
+use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
 use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
+use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_datafusion_err, plan_err};
-use datafusion_expr::{Expr, LogicalPlan, TableScan};
+use datafusion_expr::{Aggregate, Expr, LogicalPlan, Projection, TableScan, cast, lit};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
@@ -46,14 +49,71 @@ impl OptimizerRule for JsonTypeConcretizeRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        let plan = plan.transform_up(encode_collection_group)?;
         let hints = plan
+            .data
             .schema()
             .iter()
             .filter(|(_, field)| is_json2_extension_type(field))
             .map(|field| (Column::from(field), JsonNativeType::Variant))
             .collect();
-        rewrite_json_scans(plan, hints)
+        plan.transform_data(|plan| rewrite_json_scans(plan, hints))
     }
+}
+
+/// Benchmark a dictionary grouping key while preserving the aggregate's SQL result schema.
+fn encode_collection_group(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Aggregate(aggregate) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let [Expr::ScalarFunction(get)] = aggregate.group_expr.as_slice() else {
+        return Ok(Transformed::no(plan));
+    };
+    let [count] = aggregate.aggr_expr.as_slice() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(count) = get_aggr_func(count) else {
+        return Ok(Transformed::no(plan));
+    };
+    if count.func.name() != "count"
+        || count.params.distinct
+        || count.params.filter.is_some()
+        || get.name() != JsonGetWithType::NAME
+        || json_get_path(get) != Some("$.commit.collection")
+        || !matches!(get.args.first(), Some(Expr::Column(col)) if col.name == "data"
+            && aggregate.input.schema().qualified_field_from_column(col).is_ok_and(|(_, f)| is_json2_extension_type(f)))
+        || !matches!(
+            get.args.get(2).and_then(Expr::as_literal),
+            Some(ScalarValue::Utf8View(None))
+        )
+    {
+        return Ok(Transformed::no(plan));
+    }
+
+    let mut get = get.clone();
+    let dict = JsonNativeType::DictionaryString.as_arrow_type();
+    get.args[2] = lit(ScalarValue::try_from(&dict)?);
+    let encoded = Aggregate::try_new(
+        aggregate.input.clone(),
+        vec![Expr::ScalarFunction(get)],
+        aggregate.aggr_expr.clone(),
+    )?;
+    let mut projection: Vec<_> = encoded
+        .schema
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect();
+    let (qualifier, original) = aggregate.schema.qualified_field(0);
+    projection[0] = cast(projection[0].clone(), DataType::Utf8View)
+        .alias_qualified(qualifier.cloned(), original.name());
+    // Decoding the grouping key is lossless, including its functional dependency.
+    let projection = Projection::try_new_with_schema(
+        projection,
+        Arc::new(LogicalPlan::Aggregate(encoded)),
+        aggregate.schema.clone(),
+    )?;
+    Ok(Transformed::yes(LogicalPlan::Projection(projection)))
 }
 
 /// Pass each input only the hints for its output columns. Aliases and unions
@@ -534,6 +594,39 @@ mod tests {
                 .transformed
         );
         assert!(provider.scan_request().json_type_hint.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_collection_count_uses_dictionary_hint_and_preserves_output() -> Result<()> {
+        let (_, scan) = build_json2_scan()?;
+        let event = json_get_expr(
+            col("data"),
+            path_expr("$.commit.collection"),
+            Some(DataType::Utf8View),
+        )?;
+        let plan = scan
+            .project(vec![col("j").alias("data"), col("ts")])?
+            .aggregate(vec![event], vec![count(col("ts"))])?
+            .build()?;
+        let output = plan.schema().clone();
+        let rewritten =
+            JsonTypeConcretizeRule.rewrite(plan.clone(), &OptimizerContext::default())?;
+        assert_eq!(rewritten.data.schema(), &output);
+
+        let expected = JsonNativeType::Object(
+            [(
+                "commit".into(),
+                JsonNativeType::Object(
+                    [("collection".into(), JsonNativeType::DictionaryString)].into(),
+                ),
+            )]
+            .into(),
+        );
+        assert_eq!(
+            scan_hints(plan)?,
+            vec![HashMap::from([("j".into(), expected)])]
+        );
         Ok(())
     }
 

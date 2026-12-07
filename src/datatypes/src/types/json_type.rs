@@ -61,6 +61,8 @@ pub enum JsonNativeType {
     /// "lifted" type of two conflicting JSON types. For example, when merging JSON types of "Bool"
     /// and "Number".
     Variant,
+    /// Query-only representation for a dictionary-encoded string grouping key.
+    DictionaryString,
 }
 
 impl JsonNativeType {
@@ -130,6 +132,10 @@ impl JsonNativeType {
                 JsonNumberType::F64 => ArrowDataType::Float64,
             },
             JsonNativeType::String => ArrowDataType::Utf8View,
+            JsonNativeType::DictionaryString => ArrowDataType::Dictionary(
+                Box::new(ArrowDataType::Int32),
+                Box::new(ArrowDataType::Utf8),
+            ),
             JsonNativeType::Array(array) => {
                 ArrowDataType::List(Arc::new(Field::new("item", array.as_arrow_type(), true)))
             }
@@ -190,6 +196,11 @@ impl TryFrom<&ArrowDataType> for JsonNativeType {
 
     fn try_from(t: &ArrowDataType) -> Result<Self> {
         let t = match t {
+            ArrowDataType::Dictionary(key, value)
+                if **key == ArrowDataType::Int32 && **value == ArrowDataType::Utf8 =>
+            {
+                Self::DictionaryString
+            }
             ArrowDataType::Null => JsonNativeType::Null,
             ArrowDataType::Boolean => JsonNativeType::Bool,
             ArrowDataType::Int8
@@ -243,6 +254,7 @@ impl Display for JsonNativeType {
             JsonNativeType::Number(_) => {
                 write!(f, r#""<Number>""#)
             }
+            JsonNativeType::DictionaryString => write!(f, r#""<DictionaryString>""#),
             JsonNativeType::String => write!(f, r#""<String>""#),
             JsonNativeType::Array(item_type) => write!(f, "[{}]", item_type),
             JsonNativeType::Object(object) => {

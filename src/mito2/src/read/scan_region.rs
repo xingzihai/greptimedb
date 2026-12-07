@@ -2249,6 +2249,7 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
         JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
         JsonNativeType::Number(number) => json!(number),
         JsonNativeType::Null
+        | JsonNativeType::DictionaryString
         | JsonNativeType::Bool
         | JsonNativeType::String
         | JsonNativeType::Variant => json!(target),
