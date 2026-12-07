@@ -2667,11 +2667,13 @@ impl ScanInput {
     ///   committed, capped by the bound the round was given: a holder signs nothing above the
     ///   numbers it has written, because the rows committed into the range after this round would
     ///   then be skipped;
-    /// * a piece of another creator without one was read to the greatest sequence the files of
-    ///   that creator here state in the statistics of their `__sequence` column, which is the
-    ///   boundary the holder covered of that creator's domain. A creator that left no such file
-    ///   here, a file this read never opened, and a file whose statistics state no number all
-    ///   prove no boundary above the piece's own cursor;
+    /// * a piece of another creator without one is stated only by a region that holds a file of
+    ///   that creator able to give the piece a row, and then at the greatest sequence those files
+    ///   state in the statistics of their `__sequence` column, which is the boundary the holder
+    ///   covered of that creator's domain. A region that holds no such file never read the piece,
+    ///   so the piece is no boundary it can state and it states nothing of it; a file this read
+    ///   never opened and a file whose statistics state no number prove no boundary above the
+    ///   piece's own cursor;
     /// * a piece whose proven boundary sits below its own cursor proves nothing above what the
     ///   caller has consumed already, so it does not advance it: the piece is restated at the
     ///   cursor the caller gave, because a consumer that rebuilds its map from the report drops
@@ -2701,12 +2703,18 @@ impl ScanInput {
                     None if *creator == own => Some(own_bound),
                     None => {
                         let expr = self.piece_expression(piece.partition_expr.as_deref())?;
+                        // A region states a piece it holds a row of, and nothing of one it does
+                        // not: it read none of that piece, which is not the same statement as
+                        // reading it to its cursor.
+                        if !self.holds_piece_of(*creator, expr.as_ref()) {
+                            continue;
+                        }
                         self.creator_covered_bound(*creator, expr.as_ref())
                     }
                 };
-                // A piece the request names is always stated, and never below the cursor it was
-                // given: the report is the whole map, so a piece left out of it is a piece
-                // dropped from the consumer's rebuild.
+                // A stated piece is never below the cursor it was given: the report is the whole
+                // map a consumer rebuilds, so a piece restated at its own cursor drops nothing,
+                // while one left out of the report is dropped from the rebuild.
                 let bound = bound.map_or(piece.seq, |bound| bound.max(piece.seq));
                 self.piece_watermarks
                     .state(*creator, piece.partition_expr.as_deref(), bound);
@@ -2754,6 +2762,26 @@ impl ScanInput {
             }
         }
         Ok(())
+    }
+
+    /// Whether this read holds a file of `creator` that can give the piece `domain` a row: one
+    /// whose domain is not provably disjoint from the piece's ([`domains_are_disjoint`]).
+    ///
+    /// A region that holds none of them read no row of the piece, so the piece is no boundary it
+    /// can state; one that holds a file of the creator states the piece, proved or not.
+    fn holds_piece_of(&self, creator: u64, domain: Option<&PartitionExpr>) -> bool {
+        self.files.iter().any(|file| {
+            let meta = file.meta_ref();
+            meta.region_id.as_u64() == creator
+                && !domains_are_disjoint(
+                    domain,
+                    held_domain(
+                        meta.partition_expr.as_deref(),
+                        self.region_partition_expr.as_ref(),
+                    )
+                    .as_ref(),
+                )
+        })
     }
 
     /// The greatest sequence the files of `creator` that can hold a row of the piece `domain`

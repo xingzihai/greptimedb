@@ -17,6 +17,11 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Row, Rows};
+use common_recordbatch::adapter::{
+    PIECE_WATERMARK_METRIC, PieceWatermark, PieceWatermarkAccumulator,
+};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
+use datafusion_expr::{col, lit};
 use datatypes::arrow::array::UInt64Array;
 use datatypes::value::Value;
 use futures::TryStreamExt;
@@ -2538,6 +2543,161 @@ async fn test_full_round_restates_each_piece_of_a_retired_creator() {
         ],
         pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
         "a bound above the cursor of its piece advances it to what the file proves"
+    );
+}
+
+/// A region that holds no file of another creator states nothing of the pieces the request names
+/// of that creator, not even at the cursor the request gave: it read no row of them, which is not
+/// the same statement as reading them to their cursors.
+#[tokio::test]
+async fn test_full_round_states_no_piece_of_a_creator_it_holds_nothing_of() {
+    let mut env = TestEnv::with_prefix("test_full_round_absent_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "10");
+
+    // Two rows of the holder's own numbering and not one file of the named creator.
+    let schema = create_region(&engine, holder, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        holder,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+
+    let request = piece_scan_creators(
+        [(
+            creator,
+            vec![piece_shard(Some(left), 0), piece_shard(Some(right), 0)],
+        )],
+        0,
+        20,
+    );
+    assert_eq!(
+        vec![(0, 1), (1000, 2)],
+        scan_row_sequences(&engine, holder, request.clone()).await,
+        "the round reads the rows of this region's own numbering"
+    );
+
+    let report = scan_piece_watermarks(&engine, holder, request).await;
+    assert!(
+        report
+            .iter()
+            .all(|watermark| watermark.creator != creator.as_u64()),
+        "a region that holds no file of the creator states no piece of it, even at the cursor the \
+         request gave: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|watermark| watermark.creator == holder.as_u64()),
+        "the holder still states its own domain, which it read: {report:?}"
+    );
+}
+
+/// A region that holds a file of another creator states a piece of it only from what the round
+/// read: when the round's filters prune every row group of that file away, no footer proves the
+/// boundary its rows sit below, so the piece is restated at the cursor the caller gave instead of
+/// advanced to a figure nobody read.
+#[tokio::test]
+async fn test_full_round_restates_a_piece_it_read_no_footer_for() {
+    let mut env = TestEnv::with_prefix("test_full_round_unread_footer").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let domain = piece("0", "10");
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "10");
+
+    let schema = create_region_in_domain(&engine, creator, &domain).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 6, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+
+    create_region_in_domain(&engine, holder, &domain).await;
+    adopt_file(&engine, holder, only_file(&engine, creator));
+
+    let round = || {
+        piece_scan_creators(
+            [(
+                creator,
+                vec![
+                    piece_shard(Some(left.clone()), 3),
+                    piece_shard(Some(right.clone()), 3),
+                ],
+            )],
+            0,
+            20,
+        )
+    };
+    let pieces_of = |report: &[PieceWatermark]| -> Vec<PieceWatermark> {
+        report
+            .iter()
+            .filter(|watermark| watermark.creator == creator.as_u64())
+            .cloned()
+            .collect()
+    };
+
+    // Reading the file proves the boundary its numbers end at.
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 6,
+            },
+        ],
+        pieces_of(&scan_piece_watermarks(&engine, holder, round()).await),
+        "a file this round opened states the boundary of the pieces it holds"
+    );
+
+    // A predicate outside the tag the file holds prunes every row group of it, so this round
+    // opens no footer of the creator and proves no boundary of either piece.
+    let mut request = round();
+    request.filters = vec![col("tag_0").eq(lit("absent"))];
+    assert!(
+        scan_row_sequences(&engine, holder, request.clone())
+            .await
+            .is_empty(),
+        "the predicate selects no row of the file"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 3,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 3,
+            },
+        ],
+        pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
+        "a piece this region holds but proved no boundary for is restated at the cursor it was \
+         given rather than advanced"
     );
 }
 

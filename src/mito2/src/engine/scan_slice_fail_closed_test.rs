@@ -1475,8 +1475,8 @@ async fn test_split_child_mixed_files() {
 /// creator the map never named is read from `0` like every other row of the round, and the round
 /// reports the boundary that creator's file states. Without the entry, a consumer that rebuilds its
 /// map from the report has no cursor of that creator, and its next delta refuses the very file this
-/// round read. The one piece the map names that no file here proves is reported too, at the cursor
-/// the map gave it: a piece left out of the report is a piece the rebuild drops.
+/// round read. A piece the map names of a creator this region holds no file of is left out: the
+/// round read no row of it, so it is no boundary this region can state.
 #[tokio::test]
 async fn test_full_round_reads_and_reports_a_creator_without_cursor() {
     let mut env = TestEnv::with_prefix("test_full_round_creator_without_cursor").await;
@@ -1514,21 +1514,15 @@ async fn test_full_round_reads_and_reports_a_creator_without_cursor() {
             },
             PieceWatermark {
                 scanned_region: region.as_u64(),
-                creator: sibling.as_u64(),
-                partition_expr: None,
-                seq_h: 0,
-            },
-            PieceWatermark {
-                scanned_region: region.as_u64(),
                 creator: other.as_u64(),
                 partition_expr: None,
                 seq_h: 3,
             },
         ],
         scan_piece_watermarks(&engine, region, request).await,
-        "the round states what each side committed — the holder's own clock advanced to 3 when the \
-         adoption was applied — the cursor the map named of the sibling it holds no file of, and \
-         the boundary the creator's file ends at, so the next round has a cursor of all three"
+        "the round states what it read — the holder's own clock advanced to 3 when the adoption \
+         was applied and the boundary the creator's file ends at — and nothing of the sibling it \
+         holds no file of"
     );
 }
 
