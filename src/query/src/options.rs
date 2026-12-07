@@ -446,7 +446,12 @@ impl FlowQueryExtensions {
         Some(Arc::new(
             cursors
                 .iter()
-                .map(|(region_id, seq)| (*region_id, vec![CursorShard::whole_domain(*seq)]))
+                .map(|(region_id, seq)| {
+                    (
+                        *region_id,
+                        vec![CursorShard::whole_domain(*region_id, *seq)],
+                    )
+                })
                 .collect(),
         ))
     }
@@ -551,7 +556,7 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
         match cursor {
             WireCursor::Seq(seq) => {
                 scalars.insert(region_id, seq);
-                pieces.insert(region_id, vec![CursorShard::whole_domain(seq)]);
+                pieces.insert(region_id, vec![CursorShard::whole_domain(region_id, seq)]);
             }
             WireCursor::Pieces(wire) => {
                 states_pieces = true;
@@ -564,6 +569,241 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
         ParsedCursors::Pieces(pieces)
     } else {
         ParsedCursors::Scalars(scalars)
+    })
+}
+
+/// `flow.piece_holders` as the entries it states.
+///
+/// A repeated holder id has to be refused: a map keeps one of the two piece lists without a
+/// word, and the pieces the dropped one named are then planned for nobody.
+struct UniqueHolders(Vec<(String, Vec<WirePieceRef>)>);
+
+/// One piece a holder is planned to read, as the extension states it: the region that allocated
+/// the rows and the expression it is held in, which is how the cursor payload names it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePieceRef {
+    creator: u64,
+    #[serde(default)]
+    expr: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for UniqueHolders {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HoldersVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HoldersVisitor {
+            type Value = UniqueHolders;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of holder region id to the pieces it must read")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error as _;
+
+                let mut holders: Vec<(String, Vec<WirePieceRef>)> = Vec::new();
+                while let Some((holder, pieces)) = map.next_entry::<String, Vec<WirePieceRef>>()? {
+                    if holders.iter().any(|(seen, _)| *seen == holder) {
+                        return Err(A::Error::custom(format!(
+                            "Duplicate holder id {} in {}",
+                            holder, FLOW_PIECE_HOLDERS
+                        )));
+                    }
+                    holders.push((holder, pieces));
+                }
+                Ok(UniqueHolders(holders))
+            }
+        }
+
+        deserializer.deserialize_map(HoldersVisitor)
+    }
+}
+
+/// Parses [`FLOW_PIECE_HOLDERS`]: one entry per holder region, naming the pieces it must read by
+/// the creator and expression the cursor payload states them with.
+///
+/// A holder that names no piece, a repeated piece of one holder, and a malformed expression are
+/// refused here, before anything is scanned: each would silently change which pieces are read,
+/// or by whom, and a piece nobody reads cannot be proved read.
+fn parse_piece_holders(value: &str) -> Result<BTreeMap<u64, Vec<PieceRef>>> {
+    let wire = serde_json::from_str::<UniqueHolders>(value).map_err(|e| {
+        invalid_query_context_extension(format!(
+            "Invalid JSON for {}: {} ({})",
+            FLOW_PIECE_HOLDERS, value, e
+        ))
+    })?;
+
+    let mut holders = BTreeMap::new();
+    for (raw_holder, pieces) in wire.0 {
+        let holder = raw_holder.parse::<u64>().map_err(|_| {
+            invalid_query_context_extension(format!(
+                "Invalid holder region id in {}: {}",
+                FLOW_PIECE_HOLDERS, raw_holder
+            ))
+        })?;
+        if holders.contains_key(&holder) {
+            return Err(invalid_query_context_extension(format!(
+                "Duplicate holder region id {} in {}",
+                holder, FLOW_PIECE_HOLDERS
+            )));
+        }
+        if pieces.is_empty() {
+            return Err(invalid_query_context_extension(format!(
+                "Region {} is planned as a holder of no piece in {}, so it states no piece to read",
+                holder, FLOW_PIECE_HOLDERS
+            )));
+        }
+        let mut planned = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let partition_expr = match piece.expr {
+                Some(expr) => Some(validate_partition_expr(holder, &expr)?),
+                None => None,
+            };
+            let piece = PieceRef {
+                creator: piece.creator,
+                partition_expr,
+            };
+            if planned.contains(&piece) {
+                return Err(invalid_query_context_extension(format!(
+                    "Holder region {} plans the piece of creator {} more than once in {}",
+                    holder, piece.creator, FLOW_PIECE_HOLDERS
+                )));
+            }
+            planned.push(piece);
+        }
+        holders.insert(holder, planned);
+    }
+    Ok(holders)
+}
+
+/// Checks that a holder selection only references pieces the cursor payload states, and that
+/// every piece the payload states is planned for some holder.
+///
+/// A selection that names a piece the payload does not state bounds nothing; a piece the payload
+/// states but no holder reads is a piece nobody can prove read. Both are refused before the
+/// query is planned, because either would turn a fenced round into one that reports a partial
+/// set of pieces as complete.
+fn validate_piece_holders(
+    holders: &BTreeMap<u64, Vec<PieceRef>>,
+    pieces: Option<&HashMap<u64, Vec<CursorShard>>>,
+    incremental_mode: Option<FlowIncrementalMode>,
+    read_row_sequence: bool,
+) -> Result<()> {
+    let Some(pieces) = pieces else {
+        return Err(invalid_query_context_extension(format!(
+            "{} selects the pieces of each holder, which requires {} to state them piece by \
+             piece",
+            FLOW_PIECE_HOLDERS, FLOW_INCREMENTAL_AFTER_SEQS
+        )));
+    };
+    if incremental_mode != Some(FlowIncrementalMode::PieceFenced) || !read_row_sequence {
+        return Err(invalid_query_context_extension(format!(
+            "{} selects the pieces of each holder, which only a fenced physical-sequence read \
+             enforces: {}={} and {}=true are required",
+            FLOW_PIECE_HOLDERS,
+            FLOW_INCREMENTAL_MODE,
+            FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+            FLOW_READ_ROW_SEQUENCE
+        )));
+    }
+
+    let states = |piece: &PieceRef| {
+        pieces.get(&piece.creator).is_some_and(|shards| {
+            shards
+                .iter()
+                .any(|shard| shard.partition_expr.as_deref() == piece.partition_expr.as_deref())
+        })
+    };
+    for (holder, planned) in holders {
+        for piece in planned {
+            if !states(piece) {
+                return Err(invalid_query_context_extension(format!(
+                    "Holder region {} plans a piece of creator {} (expression {}) that {} does \
+                     not state",
+                    holder,
+                    piece.creator,
+                    piece.partition_expr.as_deref().unwrap_or("whole domain"),
+                    FLOW_INCREMENTAL_AFTER_SEQS
+                )));
+            }
+        }
+    }
+
+    for (creator, shards) in pieces {
+        for shard in shards {
+            let planned = holders.values().flatten().any(|piece| {
+                piece.creator == *creator
+                    && piece.partition_expr.as_deref() == shard.partition_expr.as_deref()
+            });
+            if !planned {
+                return Err(invalid_query_context_extension(format!(
+                    "The piece of creator {} (expression {}) that {} states is planned for no \
+                     holder",
+                    creator,
+                    shard.partition_expr.as_deref().unwrap_or("whole domain"),
+                    FLOW_INCREMENTAL_AFTER_SEQS
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes cursor pieces in the expression-keyed [`FLOW_INCREMENTAL_AFTER_SEQS`] form that
+/// [`parse_incremental_after_seqs`] reads back: one versioned object per region, one piece per
+/// partition expression of that region.
+///
+/// The pieces are written as stated: a piece with an upper bound states `until`, and a piece
+/// without one leaves the key out, which reads back as no bound.
+pub fn incremental_after_shards_payload(
+    pieces: &BTreeMap<u64, Vec<CursorShard>>,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        version: u64,
+        shards: Vec<Shard<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct Shard<'a> {
+        creator: u64,
+        expr: Option<&'a str>,
+        seq: SequenceNumber,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<SequenceNumber>,
+    }
+
+    let payload = pieces
+        .iter()
+        .map(|(region_id, shards)| {
+            let payload = Payload {
+                version: CURSOR_SHARD_VERSION,
+                shards: shards
+                    .iter()
+                    .map(|shard| Shard {
+                        creator: shard.creator,
+                        expr: shard.partition_expr.as_deref(),
+                        seq: shard.seq,
+                        until: shard.until,
+                    })
+                    .collect(),
+            };
+            (*region_id, payload)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    serde_json::to_string(&payload).map_err(|e| {
+        invalid_query_context_extension(format!(
+            "Cannot serialize piece cursors of {}: {}",
+            FLOW_INCREMENTAL_AFTER_SEQS, e
+        ))
     })
 }
 
@@ -670,6 +910,10 @@ struct WirePieceCursors {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireCursorPiece {
+    /// The region that allocated the numbers this piece bounds. Optional only for a payload
+    /// written before the field existed: such a piece belongs to the region it is filed under.
+    #[serde(default)]
+    creator: Option<u64>,
     /// Identity of the value domain this piece selects.
     expr: WireExpr,
     seq: WireSeq,
@@ -756,6 +1000,9 @@ fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorSha
 
     let mut pieces = Vec::with_capacity(wire.shards.len());
     for piece in wire.shards {
+        // A payload that predates the field states no creator of its own, so the region the
+        // piece is filed under is the only statement of it there is.
+        let creator = piece.creator.unwrap_or(region_id);
         let seq = piece.seq.value(region_id)?;
         let until = match piece.until {
             Some(until) => {
@@ -776,8 +1023,8 @@ fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorSha
             None => None,
         };
         pieces.push(match until {
-            Some(until) => CursorShard::new(partition_expr, seq).with_until(until),
-            None => CursorShard::new(partition_expr, seq),
+            Some(until) => CursorShard::new(creator, partition_expr, seq).with_until(until),
+            None => CursorShard::new(creator, partition_expr, seq),
         });
     }
 
@@ -1209,8 +1456,8 @@ mod flow_extension_tests {
         assert_eq!(
             parsed.creator_cursor_shards(),
             Some(Arc::new(BTreeMap::from([
-                (7, vec![CursorShard::whole_domain(10)]),
-                (8, vec![CursorShard::whole_domain(20)]),
+                (7, vec![CursorShard::whole_domain(7, 10)]),
+                (8, vec![CursorShard::whole_domain(8, 20)]),
             ])))
         );
         assert_eq!(Some(10), parsed.region_cursor(7));
@@ -1237,9 +1484,9 @@ mod flow_extension_tests {
             Some(HashMap::from([(
                 7,
                 vec![
-                    CursorShard::new(Some(low), 10).with_until(20),
-                    CursorShard::new(Some(high), 30).with_until(45),
-                    CursorShard::whole_domain(4),
+                    CursorShard::new(7, Some(low), 10).with_until(20),
+                    CursorShard::new(7, Some(high), 30).with_until(45),
+                    CursorShard::whole_domain(7, 4),
                 ]
             )]))
         );
@@ -1253,9 +1500,9 @@ mod flow_extension_tests {
             Some(Arc::new(BTreeMap::from([(
                 7,
                 vec![
-                    CursorShard::new(Some(slice_expr(0, 50)), 10).with_until(20),
-                    CursorShard::new(Some(slice_expr(50, 100)), 30).with_until(45),
-                    CursorShard::whole_domain(4),
+                    CursorShard::new(7, Some(slice_expr(0, 50)), 10).with_until(20),
+                    CursorShard::new(7, Some(slice_expr(50, 100)), 30).with_until(45),
+                    CursorShard::whole_domain(7, 4),
                 ]
             )])))
         );
@@ -1269,8 +1516,8 @@ mod flow_extension_tests {
         let expected = Some(HashMap::from([(
             7,
             vec![
-                CursorShard::new(Some(low.clone()), 10),
-                CursorShard::whole_domain(4),
+                CursorShard::new(7, Some(low.clone()), 10),
+                CursorShard::whole_domain(7, 4),
             ],
         )]));
 
@@ -1286,6 +1533,48 @@ mod flow_extension_tests {
                 "{case}: {value}"
             );
         }
+    }
+
+    /// What a producer states piece by piece reads back as the same pieces: one versioned object
+    /// per region, one piece per expression of it, and a bound only where one was stated.
+    #[test]
+    fn test_incremental_after_shards_payload_round_trips() {
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let pieces = BTreeMap::from([
+            (
+                7,
+                vec![
+                    CursorShard::new(7, Some(low), 10).with_until(20),
+                    CursorShard::new(7, Some(high), 30),
+                ],
+            ),
+            (8, vec![CursorShard::whole_domain(8, 4)]),
+        ]);
+
+        let payload = incremental_after_shards_payload(&pieces).unwrap();
+
+        assert_eq!(
+            parse_after_seqs(&payload).unwrap().creator_cursor_shards(),
+            Some(Arc::new(pieces)),
+            "{payload}"
+        );
+    }
+
+    /// The writer states the version a reader of this build knows and an explicit `null` for a
+    /// whole domain, which is a different statement from stating no expression at all.
+    #[test]
+    fn test_incremental_after_shards_payload_states_version_and_whole_domain() {
+        let payload = incremental_after_shards_payload(&BTreeMap::from([(
+            7,
+            vec![CursorShard::whole_domain(7, 4)],
+        )]))
+        .unwrap();
+
+        assert_eq!(
+            payload,
+            r#"{"7":{"version":2,"shards":[{"creator":7,"expr":null,"seq":4}]}}"#
+        );
     }
 
     /// A bound below its own cursor owes no row at all, so the payload is a mistake rather than
@@ -1378,7 +1667,7 @@ mod flow_extension_tests {
                 .creator_cursor_shards(),
             Some(Arc::new(BTreeMap::from([(
                 8,
-                vec![CursorShard::whole_domain(2).with_until(9)],
+                vec![CursorShard::whole_domain(8, 2).with_until(9)],
             )])))
         );
     }
@@ -1415,8 +1704,8 @@ mod flow_extension_tests {
         assert_eq!(
             parsed.creator_cursor_shards(),
             Some(Arc::new(BTreeMap::from([
-                (7, vec![CursorShard::whole_domain(10)]),
-                (8, vec![CursorShard::whole_domain(5).with_until(6)]),
+                (7, vec![CursorShard::whole_domain(7, 10)]),
+                (8, vec![CursorShard::whole_domain(8, 5).with_until(6)]),
             ])))
         );
         assert_eq!(Some(10), parsed.region_cursor(7));
@@ -1468,7 +1757,7 @@ mod flow_extension_tests {
             parsed.creator_cursor_shards(),
             Some(Arc::new(BTreeMap::from([(
                 7,
-                vec![CursorShard::whole_domain(10)]
+                vec![CursorShard::whole_domain(7, 10)]
             )])))
         );
     }
@@ -1562,7 +1851,7 @@ mod flow_extension_tests {
         let parsed = FlowQueryExtensions {
             incremental_after_shards: Some(HashMap::from([(
                 1,
-                vec![CursorShard::whole_domain(10)],
+                vec![CursorShard::whole_domain(1, 10)],
             )])),
             ..Default::default()
         };
@@ -1701,6 +1990,277 @@ mod flow_extension_tests {
         let exts = HashMap::from([(FLOW_SCHEDULED_TIME_MILLIS.to_string(), "-1".to_string())]);
         let dt = parse_scheduled_time_datetime(&exts).unwrap().unwrap();
         assert_eq!(dt.timestamp_millis(), -1);
+    }
+
+    /// The extensions of a fenced read of `holder`, whose payload states one piece of `creator`
+    /// and whose selection plans exactly that piece for `holder`.
+    fn fenced_extensions(
+        holder: RegionId,
+        creator: RegionId,
+        expr: Option<&str>,
+        after: u64,
+        until: u64,
+    ) -> HashMap<String, String> {
+        fenced_extensions_of(&[(holder, creator, expr)], &[(creator, expr, after, until)])
+    }
+
+    /// [`fenced_extensions`] with explicit selection and payload entries, so a test can state a
+    /// selection that references a piece the payload does not state, or a piece no holder reads.
+    fn fenced_extensions_of(
+        planned: &[(RegionId, RegionId, Option<&str>)],
+        stated: &[(RegionId, Option<&str>, u64, u64)],
+    ) -> HashMap<String, String> {
+        let mut by_creator: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+        for (creator, expr, after, until) in stated {
+            by_creator
+                .entry(creator.as_u64())
+                .or_default()
+                .push(serde_json::json!({"expr": expr, "seq": after, "until": until}));
+        }
+        let payload = by_creator
+            .into_iter()
+            .map(|(creator, shards)| {
+                (
+                    creator.to_string(),
+                    serde_json::json!({"version": 2, "shards": shards}),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut holders: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for (holder, creator, expr) in planned {
+            holders
+                .entry(holder.as_u64().to_string())
+                .or_default()
+                .push(serde_json::json!({"creator": creator.as_u64(), "expr": expr}));
+        }
+        HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_PIECE_FENCED.to_string(),
+            ),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                serde_json::to_string(&payload).unwrap(),
+            ),
+            (
+                FLOW_PIECE_HOLDERS.to_string(),
+                serde_json::to_string(&holders).unwrap(),
+            ),
+        ])
+    }
+
+    fn parse_extensions(exts: &HashMap<String, String>) -> FlowQueryExtensions {
+        FlowQueryExtensions::parse_flow_extensions(exts)
+            .unwrap()
+            .expect("a fenced request states flow context")
+    }
+
+    /// A holder is handed exactly the pieces it is planned for, each with the range the payload
+    /// states for it — the selection names the piece, the payload is the only place its bounds
+    /// come from.
+    #[test]
+    fn test_fenced_read_selects_each_holders_pieces_with_their_stated_bounds() {
+        let holder = RegionId::new(1, 1);
+        let other = RegionId::new(1, 2);
+        let creator = RegionId::new(1, 0);
+        let left = slice_expr(0, 50);
+        let right = slice_expr(50, 100);
+        let exts = fenced_extensions_of(
+            &[
+                (holder, creator, Some(&left)),
+                (holder, creator, Some(&right)),
+                (other, creator, None),
+            ],
+            &[
+                (creator, Some(&left), 10, 20),
+                (creator, Some(&right), 20, 45),
+                (creator, None, 0, 60),
+            ],
+        );
+        let parsed = parse_extensions(&exts);
+
+        assert_eq!(
+            parsed.incremental_mode,
+            Some(FlowIncrementalMode::PieceFenced)
+        );
+        assert!(parsed.is_piece_fenced());
+        assert!(parsed.should_collect_region_watermark());
+        assert_eq!(
+            parsed
+                .holder_cursor_shards(holder)
+                .map(|shards| (*shards).clone()),
+            Some(BTreeMap::from([(
+                creator.as_u64(),
+                vec![
+                    CursorShard::new(creator.as_u64(), Some(left), 10).with_until(20),
+                    CursorShard::new(creator.as_u64(), Some(right), 20).with_until(45),
+                ]
+            )]))
+        );
+        parsed.validate_holder_for_scan(holder).unwrap();
+        assert!(
+            parsed
+                .validate_holder_for_scan(RegionId::new(1, 3))
+                .is_err(),
+            "a source region the selection does not plan must not read the fence"
+        );
+    }
+
+    /// A selection that names a piece the payload does not state bounds nothing, so the request
+    /// is refused before it is planned.
+    #[test]
+    fn test_fenced_read_refuses_a_selection_of_an_unstated_piece() {
+        let holder = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 0);
+        let exts = fenced_extensions_of(
+            &[(holder, creator, Some(&slice_expr(50, 100)))],
+            &[(creator, Some(&slice_expr(0, 50)), 10, 20)],
+        );
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("does not state"),
+            "a dangling selection must be refused: {err}"
+        );
+    }
+
+    /// A piece the payload states but no holder reads would be read by nobody, so no round could
+    /// prove it read; the request is refused instead of planned with a piece missing.
+    #[test]
+    fn test_fenced_read_refuses_a_piece_planned_for_no_holder() {
+        let holder = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 0);
+        let exts = fenced_extensions_of(
+            &[(holder, creator, Some(&slice_expr(0, 50)))],
+            &[
+                (creator, Some(&slice_expr(0, 50)), 10, 20),
+                (creator, Some(&slice_expr(50, 100)), 20, 30),
+            ],
+        );
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("planned for no holder"),
+            "an unread piece must be refused: {err}"
+        );
+    }
+
+    /// The holder selection is meaningful only for the fenced mode: an executor that reads it as
+    /// an ordinary delta would not enforce it, so the combination is refused.
+    #[test]
+    fn test_fenced_holder_selection_is_refused_outside_the_fenced_mode() {
+        let holder = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 0);
+        let mut exts = fenced_extensions(holder, creator, None, 10, 20);
+        exts.insert(
+            FLOW_INCREMENTAL_MODE.to_string(),
+            FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+        );
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("only read with"),
+            "the selection must not ride on an ordinary delta: {err}"
+        );
+    }
+
+    /// An executor that does not know the fenced mode rejects the value; a request that states
+    /// the mode without the selection is refused too, instead of running a fence nobody enforces.
+    #[test]
+    fn test_fenced_mode_requires_the_holder_selection() {
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_PIECE_FENCED.to_string(),
+            ),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                r#"{"1":{"version":2,"shards":[{"expr":null,"seq":10,"until":20}]}}"#.to_string(),
+            ),
+        ]);
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains(FLOW_PIECE_HOLDERS),
+            "a fenced mode without holders must be refused: {err}"
+        );
+
+        let mut no_sequence =
+            fenced_extensions(RegionId::new(1, 1), RegionId::new(1, 0), None, 10, 20);
+        no_sequence.insert(FLOW_READ_ROW_SEQUENCE.to_string(), "false".to_string());
+        let err = FlowQueryExtensions::parse_flow_extensions(&no_sequence).unwrap_err();
+        assert!(
+            format!("{err}").contains(FLOW_READ_ROW_SEQUENCE),
+            "a fenced mode without a physical row sequence must be refused: {err}"
+        );
+
+        let mut unknown_mode =
+            fenced_extensions(RegionId::new(1, 1), RegionId::new(1, 0), None, 10, 20);
+        unknown_mode.insert(
+            FLOW_INCREMENTAL_MODE.to_string(),
+            "some_future_mode".to_string(),
+        );
+        let err = FlowQueryExtensions::parse_flow_extensions(&unknown_mode).unwrap_err();
+        assert!(
+            format!("{err}").contains(FLOW_INCREMENTAL_MODE),
+            "an executor that does not know the mode refuses it: {err}"
+        );
+    }
+
+    /// A repeated holder and a repeated piece of one holder would each silently drop a piece, so
+    /// each is refused.
+    #[test]
+    fn test_fenced_selection_refuses_repeated_entries() {
+        let holder = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 0);
+        let base = fenced_extensions(holder, creator, None, 10, 20);
+
+        let mut repeated_holder = base.clone();
+        repeated_holder.insert(
+            FLOW_PIECE_HOLDERS.to_string(),
+            format!(
+                r#"{{"{holder}":[{{"creator":{creator}}}],"{holder}":[{{"creator":{creator}}}]}}"#,
+                holder = holder.as_u64(),
+                creator = creator.as_u64()
+            ),
+        );
+        let err = FlowQueryExtensions::parse_flow_extensions(&repeated_holder).unwrap_err();
+        assert!(format!("{err}").contains("Duplicate holder"), "{err}");
+
+        let mut repeated_piece = base;
+        let mut holders: BTreeMap<String, Vec<serde_json::Value>> =
+            serde_json::from_str(repeated_piece.get(FLOW_PIECE_HOLDERS).unwrap()).unwrap();
+        let pieces = holders.get_mut(&holder.as_u64().to_string()).unwrap();
+        let first = pieces[0].clone();
+        pieces.push(first);
+        repeated_piece.insert(
+            FLOW_PIECE_HOLDERS.to_string(),
+            serde_json::to_string(&holders).unwrap(),
+        );
+        let err = FlowQueryExtensions::parse_flow_extensions(&repeated_piece).unwrap_err();
+        assert!(format!("{err}").contains("more than once"), "{err}");
+    }
+
+    /// A holder planned for no piece states nothing to read, so it is refused instead of being
+    /// treated as a holder that read nothing.
+    #[test]
+    fn test_fenced_selection_refuses_a_holder_without_pieces() {
+        let holder = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 0);
+        let mut exts = fenced_extensions(holder, creator, None, 10, 20);
+        exts.insert(
+            FLOW_PIECE_HOLDERS.to_string(),
+            format!(r#"{{"{}":[]}}"#, holder.as_u64()),
+        );
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("planned for no holder")
+                || format!("{err}").contains("no piece"),
+            "{err}"
+        );
     }
 
     #[test]

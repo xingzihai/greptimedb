@@ -1450,6 +1450,41 @@ impl EngineInner {
             request.memtable_max_sequence = Some(version_data.committed_sequence);
         }
 
+        // A fenced read states the bound it read each piece to, and a report of that bound is
+        // what the consumer files as its next cursor. A fence above the committed sequence names
+        // rows this region has not written yet: reading it would sign a range the read cannot
+        // have read, and the rows written into it later would be skipped. The region-level bound
+        // caps the fence exactly as the read itself caps it, so this is the range the read would
+        // have signed.
+        if request.piece_fenced && request.read_row_sequence {
+            let region_id_u64 = region_id.as_u64();
+            let fenced_above_committed = request
+                .creator_cursor_shards
+                .as_ref()
+                .and_then(|shards| shards.get(&region_id_u64))
+                .into_iter()
+                .flatten()
+                .filter_map(|shard| shard.until)
+                .max()
+                .map(|until| until.min(request.memtable_max_sequence.unwrap_or(until)));
+            if let Some(signed) = fenced_above_committed
+                && signed > version_data.committed_sequence
+            {
+                return SequenceRangeUnsupportedSnafu {
+                    region_id,
+                    min_seq: request.memtable_min_sequence.unwrap_or_default(),
+                    max_seq: version_data.committed_sequence,
+                    reason: format!(
+                        "the fenced read of this region states a bound {signed} above the \
+                         committed sequence {}, so the rows up to {signed} do not exist yet and \
+                         the read cannot prove it read them",
+                        version_data.committed_sequence
+                    ),
+                }
+                .fail();
+            }
+        }
+
         // Select the files and decide the exact capability from the same version
         // snapshot. Keep them together so the reader cannot recompute either
         // side from a different file set.
@@ -1537,6 +1572,7 @@ impl EngineInner {
             CacheStrategy::EnableAll(cache_manager),
         )
         .with_query_stat_counters(region.region_stats.query_stat_counters())
+        .with_committed_sequence(version_data.committed_sequence)
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
         .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)

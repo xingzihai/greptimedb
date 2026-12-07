@@ -572,8 +572,69 @@ mod tests {
         );
     }
 
+    /// Two branches of one holder read that holder's numbering to 7 and to 9: the further of the
+    /// two is what a consumer advancing from the report can safely skip past.
     #[test]
-    fn merge_merge_scan_region_watermarks_marks_missing_watermarks_unproved() {
+    fn merge_merge_scan_piece_watermarks_keeps_the_furthest_bound_of_one_holder() {
+        let branch = |seq_h: u64| {
+            let report = Arc::new(PieceWatermarkAccumulator::new(9));
+            report.state(9, None, seq_h);
+            RecordBatchMetrics {
+                piece_watermarks: report.report(),
+                ..Default::default()
+            }
+        };
+
+        for reports in [[7, 9], [9, 7]] {
+            let mut merged = BTreeMap::new();
+
+            merge_merge_scan_piece_watermarks(&mut merged, reports.map(branch));
+
+            assert_eq!(
+                finalize_piece_watermarks(merged),
+                vec![own_piece(9, 9)],
+                "two bounds of one holder keep the further, in either order"
+            );
+        }
+    }
+
+    /// Two reports of one foreign piece state delivery of `(C, 7]` and `(C, 9]` of the creator's
+    /// numbering, whose union is `(C, 9]`: the greater is what a recompute can safely skip past.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_the_greatest_foreign_delivery() {
+        for reports in [[7, 9], [9, 7]] {
+            let mut merged = BTreeMap::new();
+
+            merge_merge_scan_piece_watermarks(
+                &mut merged,
+                reports.map(|seq_h| RecordBatchMetrics {
+                    piece_watermarks: vec![PieceWatermark {
+                        scanned_region: 3,
+                        creator: 1,
+                        partition_expr: None,
+                        seq_h,
+                    }],
+                    ..Default::default()
+                }),
+            );
+
+            assert_eq!(
+                finalize_piece_watermarks(merged),
+                vec![PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 9,
+                }],
+                "two reports of one foreign piece keep the greater, in either order"
+            );
+        }
+    }
+
+    /// A foreign delivery never stands in for the holder's own bound: an own bound a branch left
+    /// unproved stays unproved, however far the other creator got.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_an_unproved_own_bound_unproved() {
         let mut merged = BTreeMap::new();
 
         merge_merge_scan_region_watermarks(&mut merged, [1, 2], std::iter::empty());

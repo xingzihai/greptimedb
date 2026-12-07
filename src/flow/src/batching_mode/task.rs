@@ -1558,6 +1558,15 @@ impl BatchingTask {
                 if let Some(error) = res.metrics.completion_error() {
                     warn!("Flow {flow_id} completed with terminal metrics error: {error}");
                 }
+                // A piece-fenced round is a success only when every piece it fenced was read to
+                // the end of exactly that range. Nothing else counts: rows affected, a delivery
+                // bound, or a heartbeat snapshot that is not yet final all leave the round
+                // unproved, and the caller must retry it rather than advance past the pieces.
+                if let QueryCoverage::PieceFencedIncrementalDelta { pieces } = coverage
+                    && let Some(reason) = Self::piece_round_failure(&res, pieces)
+                {
+                    return Ok(Some((Err(UnexpectedSnafu { reason }.build()), elapsed)));
+                }
                 debug!(
                     "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
                     elapsed,
@@ -1570,6 +1579,51 @@ impl BatchingTask {
             }
             Err(err) => Ok(Some((Err(err), elapsed))),
         }
+    }
+
+    /// Why a piece-fenced round does not count as a fenced success, if it does not.
+    ///
+    /// The proof is the round's, not each piece's: the query must have completed without a
+    /// terminal error and its terminal metrics must be final, which rules out a branch cut short
+    /// by an early stop, a result that failed after delivering part of it, and a cancelled round.
+    ///
+    /// On top of that, every piece the caller fenced must be reported read to the very bound it
+    /// was fenced with: a holder that took part says nothing about the pieces of it, so the report
+    /// is matched piece by piece — the creator, the expression and the bound — and one missing
+    /// entry fails the whole round. A piece a plan legitimately pruned (no group, no range, no row)
+    /// still states its bound, because the bound is what the round read, not what it returned.
+    ///
+    /// Taking part is read from the reports, not from the plan: the plan of a fenced round names
+    /// the holders it was built for, so a plan-level set would count a holder whose branch never
+    /// reported as having taken part.
+    fn piece_round_failure(res: &OutputWithMetrics, pieces: &[FencedPiece]) -> Option<String> {
+        if let Some(error) = res.metrics.completion_error() {
+            return Some(format!("the fenced query did not complete: {error}"));
+        }
+        if !res.metrics.is_ready() {
+            return Some(
+                "the fenced query's terminal metrics are not final, so a snapshot taken while it runs cannot state that it completed"
+                    .to_string(),
+            );
+        }
+        let reported = res.piece_watermarks().unwrap_or_default();
+        let missing = pieces
+            .iter()
+            .filter(|piece| {
+                !reported.iter().any(|watermark| {
+                    watermark.scanned_region == piece.scanned_region
+                        && watermark.creator == piece.creator
+                        && watermark.partition_expr == piece.partition_expr
+                        && watermark.seq_h == piece.until
+                })
+            })
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "the piece-fenced round did not read every piece it fenced to its bound: pieces {missing:?} were reported by nobody, or at a boundary other than the one they were fenced with"
+        ))
     }
 
     /// Restore dirty windows consumed by a failed query so they are retried on

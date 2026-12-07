@@ -36,6 +36,297 @@ pub fn simplify_merged_partition_expr(expr: PartitionExpr) -> PartitionExpr {
     try_simplify_merged_partition_expr(&expr).unwrap_or(expr)
 }
 
+/// Proves that every row `domain` admits is admitted by at least one of `pieces`.
+///
+/// `Some(expr)` states a value domain by a partition expression, `None` the whole domain; the
+/// same holds for `domain`. A row is admitted the way a reader selects rows with such an
+/// expression, which is what [`PartitionExpr::try_as_logical_expr`] states: a comparison that
+/// evaluates to NULL selects nothing, so only the comparisons its rewrite widens (`<`, `<=`,
+/// `<>`) admit a NULL value.
+///
+/// `false` means the proof could not be completed — an expression this function does not
+/// understand, a NULL bound, a set of pieces whose union only covers the domain jointly across
+/// several dimensions — and must be read as a refusal, never as a decision.
+pub fn pieces_cover_domain(
+    domain: Option<&PartitionExpr>,
+    pieces: &[Option<PartitionExpr>],
+) -> bool {
+    if pieces.iter().any(Option::is_none) {
+        return true;
+    }
+
+    let mut exprs: Vec<PartitionExpr> = Vec::with_capacity(pieces.len() + 1);
+    if let Some(domain) = domain {
+        exprs.push(domain.clone());
+    }
+    exprs.extend(pieces.iter().flatten().cloned());
+
+    let Ok(collider) = Collider::new(&exprs) else {
+        return false;
+    };
+    let Some(denorm_values) = build_denorm_values(&collider) else {
+        return false;
+    };
+
+    let domain_is_stated = usize::from(domain.is_some());
+    let mut domain_terms = Vec::new();
+    let mut piece_terms = Vec::new();
+    for atomic in &collider.atomic_exprs {
+        let Some(term) = cover_term_from_atomic(atomic, &denorm_values) else {
+            return false;
+        };
+        if atomic.source_expr_index < domain_is_stated {
+            domain_terms.push(term);
+        } else {
+            piece_terms.push(term);
+        }
+    }
+    if domain.is_none() {
+        domain_terms.push(CoverTerm::whole_domain());
+    }
+    if domain_terms.is_empty() {
+        return false;
+    }
+
+    domain_terms
+        .iter()
+        .all(|term| term_is_covered(term, &piece_terms))
+}
+
+/// Proves that no row is admitted by both `left` and `right`.
+///
+/// `Some(expr)` states a value domain by a partition expression, `None` the whole domain; a row is
+/// admitted the way a reader selects rows with such an expression, the same reading
+/// [`pieces_cover_domain`] uses.
+///
+/// `false` means the proof could not be completed — an unstated domain meets everything, and so
+/// does an expression this module cannot turn into per-dimension intervals, or two domains that
+/// only miss each other across several dimensions at once. It must be read as "the two may share
+/// a row", never as a decision.
+pub fn domains_are_disjoint(left: Option<&PartitionExpr>, right: Option<&PartitionExpr>) -> bool {
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    let exprs = [left.clone(), right.clone()];
+    let Ok(collider) = Collider::new(&exprs) else {
+        return false;
+    };
+    let Some(denorm_values) = build_denorm_values(&collider) else {
+        return false;
+    };
+
+    // One expression states one conjunction; anything else is a shape this analysis does not
+    // decide, and an undecided pair is never reported as disjoint.
+    let mut terms: [Option<CoverTerm>; 2] = [None, None];
+    for atomic in &collider.atomic_exprs {
+        let Some(term) = cover_term_from_atomic(atomic, &denorm_values) else {
+            return false;
+        };
+        match &mut terms[atomic.source_expr_index] {
+            slot @ None => *slot = Some(term),
+            Some(_) => return false,
+        }
+    }
+    let [Some(left), Some(right)] = terms else {
+        return false;
+    };
+
+    left.constraints.iter().any(|(dim, interval)| {
+        let Some(other) = right.constraints.get(dim) else {
+            return false;
+        };
+        interval.is_disjoint_from(other)
+            && !(left.null_dims.contains(dim) && right.null_dims.contains(dim))
+    })
+}
+
+/// A conjunction of per-dimension value sets, as the rows one branch of a disjunction admits.
+///
+/// A dimension the term does not constrain admits every value, NULL included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoverTerm {
+    constraints: BTreeMap<PartitionDim, Interval>,
+    /// The constrained dimensions that also admit a NULL value.
+    null_dims: BTreeSet<PartitionDim>,
+}
+
+impl CoverTerm {
+    /// The whole domain: no dimension constrained.
+    fn whole_domain() -> Self {
+        Self {
+            constraints: BTreeMap::new(),
+            null_dims: BTreeSet::new(),
+        }
+    }
+
+    fn is_subset_of(&self, other: &Self) -> bool {
+        for (column, other_interval) in &other.constraints {
+            let Some(interval) = self.constraints.get(column) else {
+                return false;
+            };
+            if !interval.is_subset_of(other_interval) {
+                return false;
+            }
+            if self.null_dims.contains(column) && !other.null_dims.contains(column) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The rows one branch of a disjunction admits, or `None` for a branch this analysis cannot state.
+fn cover_term_from_atomic(atomic: &AtomicExpr, denorm_values: &DenormValues) -> Option<CoverTerm> {
+    let mut constraints = BTreeMap::new();
+    let mut null_dims = BTreeSet::new();
+
+    let mut i = 0;
+    while i < atomic.nucleons.len() {
+        let column = atomic.nucleons[i].column();
+        if !denorm_values.contains_key(column) {
+            return None;
+        }
+        let start = i;
+        while i < atomic.nucleons.len() && atomic.nucleons[i].column() == column {
+            i += 1;
+        }
+
+        let nucleons = &atomic.nucleons[start..i];
+        let interval = interval_from_nucleons(nucleons)?;
+        if nucleons
+            .iter()
+            .all(|nucleon| admits_null_value(nucleon.op()))
+        {
+            null_dims.insert(column.clone());
+        }
+        constraints.insert(column.clone(), interval);
+    }
+
+    Some(CoverTerm {
+        constraints,
+        null_dims,
+    })
+}
+
+/// Whether the rewritten comparison selects a row whose dimension is NULL.
+///
+/// [`PartitionExpr::try_as_logical_expr`] widens `col < v`, `col <= v` and `col <> v` with
+/// `col IS NULL`, and leaves `col = v`, `col > v` and `col >= v` to evaluate to NULL, which a
+/// reader counts as unselected.
+fn admits_null_value(op: &GluonOp) -> bool {
+    matches!(op, GluonOp::Lt | GluonOp::LtEq)
+}
+
+fn term_is_covered(domain: &CoverTerm, pieces: &[CoverTerm]) -> bool {
+    if pieces.iter().any(|piece| domain.is_subset_of(piece)) {
+        return true;
+    }
+
+    // Every other proof would need the pieces to cover a box jointly across several dimensions.
+    let mut dims = domain.constraints.keys();
+    let (Some(dim), None) = (dims.next(), dims.next()) else {
+        return false;
+    };
+
+    let mut parts: Vec<&Interval> = Vec::new();
+    let mut admits_null = false;
+    for piece in pieces {
+        if piece.constraints.keys().any(|column| column != dim) {
+            continue;
+        }
+        match piece.constraints.get(dim) {
+            Some(interval) => {
+                parts.push(interval);
+                admits_null |= piece.null_dims.contains(dim);
+            }
+            // A piece that constrains no dimension admits every row.
+            None => return true,
+        }
+    }
+    if domain.null_dims.contains(dim) && !admits_null {
+        return false;
+    }
+
+    interval_union_covers(&domain.constraints[dim], &parts)
+}
+
+/// Whether the union of `parts` covers `target`.
+///
+/// Both sides are stated over the same normalized values, so the proof splits the line at those
+/// values: every open span between two of them and every one of them is either inside the target
+/// or not, and inside one of the parts or not.
+fn interval_union_covers(target: &Interval, parts: &[&Interval]) -> bool {
+    if target.is_empty() {
+        return true;
+    }
+    let mut cuts: Vec<OrderedF64> = Vec::new();
+    for interval in std::iter::once(target).chain(parts.iter().copied()) {
+        for bound in [&interval.lower, &interval.upper] {
+            if let Bound::Included(value) | Bound::Excluded(value) = bound {
+                cuts.push(*value);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let covered = |index: usize, point: bool| {
+        parts
+            .iter()
+            .any(|part| interval_contains_cell(part, &cuts, index, point))
+    };
+    for cut in 0..cuts.len() {
+        if interval_contains_cell(target, &cuts, cut, true) && !covered(cut, true) {
+            return false;
+        }
+    }
+    for span in 0..=cuts.len() {
+        if interval_contains_cell(target, &cuts, span, false) && !covered(span, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `interval` contains one cell of the split `cuts`: the point at `cuts[index]` when
+/// `point` is set, else the open span between `cuts[index - 1]` and `cuts[index]`, the two ends of
+/// the line standing for an absent neighbour.
+fn interval_contains_cell(
+    interval: &Interval,
+    cuts: &[OrderedF64],
+    index: usize,
+    point: bool,
+) -> bool {
+    if !point {
+        let above_lower = match &interval.lower {
+            Bound::Unbounded => true,
+            Bound::Included(value) | Bound::Excluded(value) => {
+                index > 0 && *value <= cuts[index - 1]
+            }
+        };
+        let below_upper = match &interval.upper {
+            Bound::Unbounded => true,
+            Bound::Included(value) | Bound::Excluded(value) => {
+                index < cuts.len() && *value >= cuts[index]
+            }
+        };
+        return above_lower && below_upper;
+    }
+
+    let value = cuts[index];
+    let above_lower = match &interval.lower {
+        Bound::Unbounded => true,
+        Bound::Included(bound) => value >= *bound,
+        Bound::Excluded(bound) => value > *bound,
+    };
+    let below_upper = match &interval.upper {
+        Bound::Unbounded => true,
+        Bound::Included(bound) => value <= *bound,
+        Bound::Excluded(bound) => value < *bound,
+    };
+    above_lower && below_upper
+}
+
 type DenormValues = BTreeMap<PartitionDim, BTreeMap<OrderedF64, Value>>;
 
 fn try_simplify_merged_partition_expr(expr: &PartitionExpr) -> Option<PartitionExpr> {
@@ -205,6 +496,25 @@ impl Interval {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Equal => {
                 matches!(self.lower, Bound::Excluded(_)) || matches!(self.upper, Bound::Excluded(_))
+            }
+        }
+    }
+
+    /// Whether no value lies in both intervals.
+    ///
+    /// Unlike [`has_gap`], which asks whether two intervals leave a hole to fill when merged, two
+    /// intervals that meet at one value still share it: `[0, 5)` and `[5, 9)` share nothing, while
+    /// `[0, 5]` and `[5, 9)` share the value `5`.
+    fn is_disjoint_from(&self, other: &Interval) -> bool {
+        let (left, right) = match cmp_lower(&self.lower, &other.lower) {
+            std::cmp::Ordering::Greater => (other, self),
+            _ => (self, other),
+        };
+        match (&left.upper, &right.lower) {
+            (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+            (Bound::Included(u), Bound::Included(l)) => u < l,
+            (Bound::Included(u) | Bound::Excluded(u), Bound::Included(l) | Bound::Excluded(l)) => {
+                u <= l
             }
         }
     }
@@ -491,6 +801,133 @@ mod tests {
 
     fn or(lhs: PartitionExpr, rhs: PartitionExpr) -> PartitionExpr {
         PartitionExpr::new(Operand::Expr(lhs), RestrictedOp::Or, Operand::Expr(rhs))
+    }
+
+    fn pieces(exprs: Vec<PartitionExpr>) -> Vec<Option<PartitionExpr>> {
+        exprs.into_iter().map(Some).collect()
+    }
+
+    #[test]
+    fn coverage_of_adjacent_pieces() {
+        let left = col("host")
+            .gt_eq(Value::String("0".into()))
+            .and(col("host").lt(Value::String("5".into())));
+        let right = col("host")
+            .gt_eq(Value::String("5".into()))
+            .and(col("host").lt(Value::String("9".into())));
+        let domain = col("host")
+            .gt_eq(Value::String("0".into()))
+            .and(col("host").lt(Value::String("9".into())));
+
+        assert!(pieces_cover_domain(
+            Some(&domain),
+            &pieces(vec![left.clone(), right.clone()])
+        ));
+        // A hole just below the domain's end is not covered.
+        assert!(!pieces_cover_domain(
+            Some(&domain),
+            &pieces(vec![
+                left,
+                col("host")
+                    .gt_eq(Value::String("5".into()))
+                    .and(col("host").lt(Value::String("8".into())))
+            ])
+        ));
+    }
+
+    #[test]
+    fn coverage_of_a_whole_domain_needs_a_whole_domain_piece() {
+        let left = col("host").lt(Value::String("5".into()));
+        assert!(!pieces_cover_domain(None, &pieces(vec![left])));
+        assert!(pieces_cover_domain(None, &[None]));
+        assert!(pieces_cover_domain(
+            Some(&col("host").lt(Value::String("5".into()))),
+            &[None]
+        ));
+    }
+
+    #[test]
+    fn coverage_counts_the_null_rows_a_comparison_widens() {
+        // `host < 'z'` admits a NULL host, while `host >= 'a' AND host < 'z'` does not: the
+        // NULL row of the domain is selected by no piece.
+        let domain = col("host").lt(Value::String("z".into()));
+        let wide = col("host")
+            .gt_eq(Value::String("a".into()))
+            .and(col("host").lt(Value::String("z".into())));
+        assert!(!pieces_cover_domain(Some(&domain), &pieces(vec![wide])));
+
+        // A domain that rejects NULL is covered by a piece that rejects it as well.
+        let domain = col("host")
+            .gt_eq(Value::String("a".into()))
+            .and(col("host").lt(Value::String("z".into())));
+        let piece = col("host")
+            .gt_eq(Value::String("a".into()))
+            .and(col("host").lt(Value::String("z".into())));
+        assert!(pieces_cover_domain(Some(&domain), &pieces(vec![piece])));
+    }
+
+    #[test]
+    fn coverage_of_a_domain_constrained_on_two_dimensions() {
+        let box_of = |a_lo: i32, a_hi: i32, b_lo: i32, b_hi: i32| {
+            col("a")
+                .gt_eq(Value::Int32(a_lo))
+                .and(col("a").lt(Value::Int32(a_hi)))
+                .and(col("b").gt_eq(Value::Int32(b_lo)))
+                .and(col("b").lt(Value::Int32(b_hi)))
+        };
+        let domain = box_of(0, 10, 0, 10);
+
+        assert!(pieces_cover_domain(
+            Some(&domain),
+            &pieces(vec![domain.clone()])
+        ));
+
+        // A piece that leaves a corner of the domain to another is not a cover.
+        assert!(!pieces_cover_domain(
+            Some(&domain),
+            &pieces(vec![box_of(0, 10, 0, 5), box_of(0, 5, 0, 10)])
+        ));
+
+        // Two boxes that only cover the domain jointly are not proven either: the proof would
+        // have to reason across dimensions.
+        assert!(!pieces_cover_domain(
+            Some(&domain),
+            &pieces(vec![box_of(0, 10, 0, 5), box_of(0, 10, 5, 10)])
+        ));
+    }
+
+    #[test]
+    fn disjointness_of_adjacent_pieces() {
+        let left = col("host")
+            .gt_eq(Value::String("0".into()))
+            .and(col("host").lt(Value::String("5".into())));
+        let right = col("host")
+            .gt_eq(Value::String("5".into()))
+            .and(col("host").lt(Value::String("9".into())));
+        // `[0, 5)` and `[5, 9)` share no value.
+        assert!(domains_are_disjoint(Some(&left), Some(&right)));
+        assert!(domains_are_disjoint(Some(&right), Some(&left)));
+        // A piece meets itself.
+        assert!(!domains_are_disjoint(Some(&left), Some(&left)));
+        // An unstated domain meets everything, so nothing is proven about it.
+        assert!(!domains_are_disjoint(None, Some(&left)));
+        assert!(!domains_are_disjoint(Some(&left), None));
+    }
+
+    #[test]
+    fn disjointness_keeps_the_null_rows_a_comparison_widens() {
+        // `host < 'a'` admits a NULL host and `host >= 'z'` does not, so even the widened row
+        // stays on one side: the two domains share nothing.
+        let below = col("host").lt(Value::String("a".into()));
+        let above = col("host").gt_eq(Value::String("z".into()));
+        assert!(domains_are_disjoint(Some(&below), Some(&above)));
+
+        // A disjunction is not one interval per dimension, so nothing is proven about it.
+        let split = or(
+            col("host").lt(Value::String("m".into())),
+            col("host").gt_eq(Value::String("z".into())),
+        );
+        assert!(!domains_are_disjoint(Some(&below), Some(&split)));
     }
 
     #[test]

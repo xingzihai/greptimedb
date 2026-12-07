@@ -57,6 +57,12 @@ pub enum TimeSeriesDistribution {
 /// part of it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CursorShard {
+    /// The region that allocated the sequences this slice bounds.
+    ///
+    /// A sequence number is only meaningful in the clock of the region that allocated it, so a
+    /// slice states the creator itself: [`CreatorCursorShards`] groups the slices by it as a
+    /// convenience of the map, and the two must agree.
+    pub creator: u64,
     /// Identity (`PartitionExpr::as_json_str()`) of the expression selecting this slice's value
     /// domain, or `None` for the creator region's complete value domain.
     pub partition_expr: Option<String>,
@@ -73,12 +79,16 @@ pub struct CursorShard {
 
 /// The cursor of every piece a request reads, keyed by the region that allocated the sequence
 /// numbers. Shared between the request and the reader that resolves it, so the type is named once.
+///
+/// The key groups the slices of one creator; each slice states the same creator in
+/// [`CursorShard::creator`], and a reader refuses a map whose two statements disagree.
 pub type CreatorCursorShards = Arc<BTreeMap<u64, Vec<CursorShard>>>;
 
 impl CursorShard {
-    /// Creates a slice whose delta is unbounded above.
-    pub fn new(partition_expr: Option<String>, seq: SequenceNumber) -> Self {
+    /// Creates a slice of `creator`'s numbers whose delta is unbounded above.
+    pub fn new(creator: u64, partition_expr: Option<String>, seq: SequenceNumber) -> Self {
         Self {
+            creator,
             partition_expr,
             seq,
             until: None,
@@ -87,8 +97,8 @@ impl CursorShard {
 
     /// Creates the slice covering a region's complete value domain, which is what a
     /// region-keyed cursor states.
-    pub fn whole_domain(seq: SequenceNumber) -> Self {
-        Self::new(None, seq)
+    pub fn whole_domain(creator: u64, seq: SequenceNumber) -> Self {
+        Self::new(creator, None, seq)
     }
 
     /// Returns this slice with `until` as the inclusive upper bound of its delta

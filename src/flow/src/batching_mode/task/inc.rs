@@ -326,4 +326,274 @@ impl BatchingTask {
 
         Ok(extensions)
     }
+
+    /// Whether every source table proves the physical-sequence read this task would state.
+    ///
+    /// A flow that requires an exact read fails instead of reading approximately.
+    async fn proves_physical_sequence_read(&self) -> Result<bool, Error> {
+        match self.sequence_range_capable().await {
+            Ok(capable) => Ok(capable),
+            Err(err) => {
+                if self.config.exact_sequence_range_required {
+                    return Err(err);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// The pieces a full or bootstrap round states so that what it delivers is reported piece by
+    /// piece, or `None` when nothing is known to state.
+    ///
+    /// The round states no cursor: the pieces bound no row, they name the piece each delivered row
+    /// belongs to, and they are the previous round's map without the region-level checkpoints
+    /// beside it. A round that reported nothing states nothing — there is no piece to name a row
+    /// by, and a payload naming no region is refused rather than read as a bound.
+    async fn full_round_piece_payload(&self) -> Result<Option<String>, Error> {
+        if !self.proves_physical_sequence_read().await? {
+            return Ok(None);
+        }
+        self.piece_cursor_payload(&BTreeMap::new())
+    }
+
+    /// The extensions of a caller-fenced incremental delta over exactly `pieces`.
+    ///
+    /// The caller states the fence itself, so nothing here is read from the task's checkpoints or
+    /// from the previous round's deliveries: a piece is neither supplemented from a watermark nor
+    /// replaced by a region-level cursor. A flow whose source tables cannot prove an exact
+    /// sequence-range read yields `None`, which means the round is not dispatched at all.
+    pub(super) async fn build_piece_fenced_extensions(
+        &self,
+        pieces: &[FencedPiece],
+    ) -> Result<Option<Vec<(&'static str, String)>>, Error> {
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+
+        // The physical row sequence is the only form that decides a row against the piece its
+        // creator numbered; without the capability the round cannot be read exactly, and reading
+        // it approximately would state a delivery the caller never fenced.
+        let capable = match self.sequence_range_capable().await {
+            Ok(capable) => capable,
+            Err(err) => {
+                if self.config.exact_sequence_range_required {
+                    return Err(err);
+                }
+                false
+            }
+        };
+        if !capable {
+            return Ok(None);
+        }
+
+        // One cursor piece per `(creator, expression)`, whatever holder delivers it: the bounds
+        // belong to the creator's numbering, not to the holder reading it. Two holders stating
+        // different bounds for one piece disagree about the same rows, and a whole-domain piece
+        // beside a finer one of the same creator leaves no row the finer piece decides alone.
+        let mut by_creator: BTreeMap<u64, BTreeMap<Option<String>, (u64, u64)>> = BTreeMap::new();
+        let mut by_holder: BTreeMap<u64, Vec<PieceRef>> = BTreeMap::new();
+        for piece in pieces {
+            if piece.until < piece.after {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {} fenced piece of region {} creator {} states an upper bound {} below its own cursor {}",
+                        self.config.flow_id,
+                        piece.scanned_region,
+                        piece.creator,
+                        piece.until,
+                        piece.after
+                    ),
+                }
+                .fail();
+            }
+            let stated = by_creator
+                .entry(piece.creator)
+                .or_default()
+                .entry(piece.partition_expr.clone())
+                .or_insert((piece.after, piece.until));
+            if *stated != (piece.after, piece.until) {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {} fences two different ranges of creator {} expression {}: ({}, {}] and ({}, {}]",
+                        self.config.flow_id,
+                        piece.creator,
+                        piece.partition_expr.as_deref().unwrap_or("whole domain"),
+                        stated.0,
+                        stated.1,
+                        piece.after,
+                        piece.until
+                    ),
+                }
+                .fail();
+            }
+            let planned = by_holder.entry(piece.scanned_region).or_default();
+            let reference = PieceRef {
+                creator: piece.creator,
+                partition_expr: piece.partition_expr.clone(),
+            };
+            if !planned.contains(&reference) {
+                planned.push(reference);
+            }
+        }
+        for (creator, stated) in &by_creator {
+            if stated.len() > 1 && stated.contains_key(&None) {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {} fences both the whole domain and a finer piece of creator {}; a whole-domain piece selects every row, so the finer one decides nothing alone",
+                        self.config.flow_id, creator
+                    ),
+                }
+                .fail();
+            }
+        }
+
+        let cursor_pieces = by_creator
+            .into_iter()
+            .map(|(creator, stated)| {
+                let shards = stated
+                    .into_iter()
+                    .map(|(partition_expr, (after, until))| {
+                        CursorShard::new(creator, partition_expr, after).with_until(until)
+                    })
+                    .collect::<Vec<_>>();
+                (creator, shards)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let after_seqs = incremental_after_shards_payload(&cursor_pieces).map_err(|err| {
+            UnexpectedSnafu {
+                reason: format!(
+                    "Flow {} failed to serialize its fenced piece cursors: {err}",
+                    self.config.flow_id
+                ),
+            }
+            .build()
+        })?;
+        let holders = piece_holder_payload(&by_holder)?;
+        let sink_table_id = self.sink_table_id().await?;
+
+        Ok(Some(vec![
+            (FLOW_RETURN_REGION_SEQ, "true".to_string()),
+            (FLOW_SINK_TABLE_ID, sink_table_id.to_string()),
+            // The mode, not the holder key, is what an executor that does not know a fenced
+            // read rejects: an unknown mode value fails the whole request, while an extra key
+            // would be ignored and the fence would silently degrade to an ordinary delta.
+            (
+                FLOW_INCREMENTAL_MODE,
+                FLOW_INCREMENTAL_MODE_PIECE_FENCED.to_string(),
+            ),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+            (FLOW_INCREMENTAL_AFTER_SEQS, after_seqs),
+            (FLOW_PIECE_HOLDERS, holders),
+        ]))
+    }
+
+    /// The piece payload a round states, when the execution that ran the previous one stated what
+    /// it delivered piece by piece.
+    ///
+    /// `checkpoints` supplement the region-keyed cursors a delta reads below; a round that states
+    /// no region-level cursor of its own passes none, so the payload is exactly the map's pieces.
+    fn piece_cursor_payload(
+        &self,
+        checkpoints: &BTreeMap<u64, u64>,
+    ) -> Result<Option<String>, Error> {
+        let Some(watermarks) = self
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.piece_watermarks(self))
+        else {
+            return Ok(None);
+        };
+        match piece_cursor_shards(checkpoints, &watermarks) {
+            Some(shards) => {
+                let payload = incremental_after_shards_payload(&shards).map_err(|err| {
+                    UnexpectedSnafu {
+                        reason: format!("Failed to serialize piece cursors: {err}"),
+                    }
+                    .build()
+                })?;
+                Ok(Some(payload))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// The cursor pieces a delta reads with, grouped by the region that allocated the rows'
+/// sequences.
+///
+/// A piece is filed under its creator because that is the region a scan compares a row's number
+/// against, whichever holder it reads the row from, and under the holder-side expression the
+/// rows were held in. Two holders stating different cursors of one `(creator, expression)` piece
+/// keep the least advanced one: a row above it is a row no holder proved consumed, and skipping
+/// it is the only way to lose it. A checkpointed region the watermarks never name as a creator
+/// keeps the whole-domain piece its region-keyed checkpoint stated.
+fn piece_cursor_shards(
+    checkpoints: &BTreeMap<u64, u64>,
+    watermarks: &[PieceWatermark],
+) -> Option<BTreeMap<u64, Vec<CursorShard>>> {
+    let mut pieces: BTreeMap<u64, BTreeMap<Option<String>, u64>> = BTreeMap::new();
+    for watermark in watermarks {
+        pieces
+            .entry(watermark.creator)
+            .or_default()
+            .entry(watermark.partition_expr.clone())
+            .and_modify(|seq| *seq = (*seq).min(watermark.seq_h))
+            .or_insert(watermark.seq_h);
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+
+    for (region_id, seq) in checkpoints {
+        pieces
+            .entry(*region_id)
+            .or_insert_with(|| BTreeMap::from([(None, *seq)]));
+    }
+
+    Some(
+        pieces
+            .into_iter()
+            .map(|(region_id, pieces)| {
+                let shards = pieces
+                    .into_iter()
+                    .map(|(partition_expr, seq)| CursorShard::new(region_id, partition_expr, seq))
+                    .collect();
+                (region_id, shards)
+            })
+            .collect(),
+    )
+}
+
+/// Writes [`FLOW_PIECE_HOLDERS`]: one entry per holder, naming the pieces it must read by the
+/// creator and expression the cursor payload states them with. The bounds stay in that payload
+/// and are not repeated here, so the two cannot disagree.
+fn piece_holder_payload(holders: &BTreeMap<u64, Vec<PieceRef>>) -> Result<String, Error> {
+    #[derive(serde::Serialize)]
+    struct Piece<'a> {
+        creator: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expr: Option<&'a str>,
+    }
+
+    let payload = holders
+        .iter()
+        .map(|(holder, pieces)| {
+            (
+                holder.to_string(),
+                pieces
+                    .iter()
+                    .map(|piece| Piece {
+                        creator: piece.creator,
+                        expr: piece.partition_expr.as_deref(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    serde_json::to_string(&payload).map_err(|err| {
+        UnexpectedSnafu {
+            reason: format!("Failed to serialize the fenced piece holders: {err}"),
+        }
+        .build()
+    })
 }

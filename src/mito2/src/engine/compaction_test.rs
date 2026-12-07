@@ -35,13 +35,13 @@ use store_api::region_request::{
     RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionRequest,
     RegionTruncateRequest, SetRegionOption, StagingPartitionDirective,
 };
-use store_api::storage::{CursorShard, RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::{CompactionListener, EventListener};
-use crate::engine::scan_slice_test::scan_error;
+use crate::engine::scan_slice_test::{scan_error, whole_domain_shard};
 use crate::error::Error;
 use crate::sst::file::{RegionFileId, RowSequenceProvenance};
 use crate::test_util::batch_util::sort_batches_and_print;
@@ -4811,7 +4811,7 @@ async fn test_compaction_rollover_states_the_bound_of_its_inputs() {
         memtable_max_sequence: Some(u64::MAX),
         creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
             region_id.as_u64(),
-            vec![CursorShard::whole_domain(0)],
+            vec![whole_domain_shard(0)],
         )]))),
         ..Default::default()
     };

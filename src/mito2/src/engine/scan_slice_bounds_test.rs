@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use api::v1::Rows;
-use store_api::storage::{CursorShard, RegionId};
+use store_api::storage::RegionId;
 
 use super::scan_slice_test::{
-    create_region, piece_cursor, piece_scan, put_two_pieces, scan_error, scan_row_sequences,
+    create_region, create_region_in_domain, piece, piece_cursor, piece_scan, put_two_pieces,
+    scan_error, scan_row_sequences, whole_domain_shard,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -57,12 +58,7 @@ async fn test_piece_scan_drops_rows_above_the_piece_upper_bound() {
     let rows = scan_row_sequences(
         &engine,
         region,
-        piece_scan(
-            region,
-            vec![CursorShard::whole_domain(1).with_until(3)],
-            0,
-            20,
-        ),
+        piece_scan(region, vec![whole_domain_shard(1).with_until(3)], 0, 20),
     )
     .await;
     assert_eq!(
@@ -87,7 +83,7 @@ async fn test_piece_scan_reads_above_the_cursor_without_an_upper_bound() {
     let rows = scan_row_sequences(
         &engine,
         region,
-        piece_scan(region, vec![CursorShard::whole_domain(1)], 0, 20),
+        piece_scan(region, vec![whole_domain_shard(1)], 0, 20),
     )
     .await;
     assert_eq!(
@@ -107,7 +103,7 @@ async fn test_piece_scan_bounds_each_piece_by_its_own_upper_bound() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -157,6 +153,7 @@ async fn test_piece_scan_whole_domain_shard_bounds_the_file() {
             0,
             10,
         ),
+        piece_scan(region, vec![whole_domain_shard(1).with_until(3)], 0, 10),
     )
     .await;
     assert_eq!(
@@ -188,6 +185,7 @@ async fn test_piece_scan_caps_own_upper_bound_by_the_snapshot() {
             0,
             4,
         ),
+        piece_scan(region, vec![whole_domain_shard(1).with_until(6)], 0, 4),
     )
     .await;
     assert_eq!(
@@ -236,12 +234,7 @@ async fn test_piece_scan_rejects_an_inverted_piece_bound() {
     let err = scan_error(
         &engine,
         region,
-        piece_scan(
-            region,
-            vec![CursorShard::whole_domain(3).with_until(2)],
-            0,
-            10,
-        ),
+        piece_scan(region, vec![whole_domain_shard(3).with_until(2)], 0, 10),
     )
     .await;
     assert!(
@@ -264,7 +257,7 @@ async fn scan_whole_domain_with_a_partial_shard(
             region,
             vec![
                 piece_cursor("0", "5", 5),
-                CursorShard::whole_domain(1).with_until(3),
+                whole_domain_shard(1).with_until(3),
             ],
             0,
             10,
@@ -278,7 +271,7 @@ async fn scan_whole_domain_with_a_partial_shard(
             region,
             vec![
                 piece_cursor("0", "5", 2),
-                CursorShard::whole_domain(1).with_until(3),
+                whole_domain_shard(1).with_until(3),
             ],
             0,
             10,

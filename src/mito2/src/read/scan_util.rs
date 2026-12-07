@@ -1196,6 +1196,14 @@ pub(crate) fn scan_flat_mem_ranges(
             part_metrics.inc_build_reader_cost(build_reader_start.elapsed());
 
             while let Some(record_batch) = iter.next().transpose()? {
+                // A fenced read decides every own row against its piece before delivering it, so
+                // a row a piece does not owe is not output.
+                let Some(record_batch) = stream_ctx
+                    .input
+                    .strict_memtable_piece_filter(record_batch)?
+                else {
+                    continue;
+                };
                 yield record_batch;
             }
 
@@ -1406,11 +1414,7 @@ mod split_tests {
             .with_files(files)
             .build();
 
-        StreamContext {
-            input,
-            ranges: vec![],
-            query_start: std::time::Instant::now(),
-        }
+        StreamContext::with_ranges(input, vec![], std::time::Instant::now())
     }
 
     fn single_file_range_meta() -> RangeMeta {
@@ -1923,11 +1927,11 @@ mod tests {
             .with_files(files)
             .build();
 
-        Arc::new(StreamContext {
+        Arc::new(StreamContext::with_ranges(
             input,
-            ranges: Vec::new(),
-            query_start: Instant::now(),
-        })
+            Vec::new(),
+            Instant::now(),
+        ))
     }
 
     fn new_test_file(num_rows: u64, num_series: u64) -> FileHandle {
@@ -2077,11 +2081,7 @@ mod tests {
                 .with_sequence_range(sequence)
                 .with_memtables(vec![MemRangeBuilder::new(range, stats)])
                 .build();
-            let context = Arc::new(StreamContext {
-                input,
-                ranges: vec![],
-                query_start: Instant::now(),
-            });
+            let context = Arc::new(StreamContext::with_ranges(input, vec![], Instant::now()));
             let metrics = PartitionMetrics::new(
                 metadata.region_id,
                 0,

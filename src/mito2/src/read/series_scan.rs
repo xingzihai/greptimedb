@@ -504,10 +504,13 @@ impl SeriesScan {
             metrics,
         );
 
-        Ok(Box::pin(RecordBatchStreamWrapper::new(
-            input.mapper.output_schema(),
-            Box::pin(record_batch_stream),
-        )))
+        Ok(self.stream_ctx.state_pieces_on_completion(
+            Box::pin(RecordBatchStreamWrapper::new(
+                input.mapper.output_schema(),
+                Box::pin(record_batch_stream),
+            )),
+            self.properties.partitions.len(),
+        ))
     }
 
     #[tracing::instrument(

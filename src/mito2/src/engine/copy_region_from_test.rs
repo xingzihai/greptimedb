@@ -25,6 +25,7 @@ use store_api::region_request::{RegionFlushRequest, RegionRequest};
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
+use crate::engine::scan_slice_test::whole_domain_shard;
 use crate::error::Error;
 use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
 
@@ -33,8 +34,6 @@ use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows
 /// source's numbering as this region's.
 #[tokio::test]
 async fn test_copy_region_from_drops_the_row_sequence_proof() {
-    use store_api::storage::CursorShard;
-
     use crate::engine::scan_slice_test::{piece_scan, scan_error};
     use crate::test_util::{build_rows_for_key, flush_region};
 
@@ -108,7 +107,7 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
     let err = scan_error(
         &engine,
         target_id,
-        piece_scan(source_id, vec![CursorShard::whole_domain(0)], 0, 10),
+        piece_scan(source_id, vec![whole_domain_shard(0)], 0, 10),
     )
     .await;
     assert!(

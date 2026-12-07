@@ -619,6 +619,18 @@ impl ExecutionPlanVisitor for MetricCollector {
                 }
                 continue;
             }
+            // Likewise a region scan reports the boundary it read each piece to, which is a set of
+            // bounds and not a figure to add up with the rest.
+            if let MetricValue::Custom { name, value } = m.value()
+                && name.as_ref() == PIECE_WATERMARK_METRIC
+            {
+                if let Some(pieces) = value.as_any().downcast_ref::<PieceWatermarkAccumulator>() {
+                    self.record_batch_metrics
+                        .piece_watermarks
+                        .extend(pieces.report());
+                }
+                continue;
+            }
             plan_metric
                 .metrics
                 .push((m.value().name().to_string(), m.value().as_usize()));
@@ -686,9 +698,10 @@ pub struct RecordBatchMetrics {
     pub query_load_region_id: Option<u64>,
     /// Per-region watermark for incremental-read checkpoint advancement.
     ///
-    /// The watermark is the latest sequence (`seq`) this query round safely read
-    /// for each participating region. Flow uses it to decide where the next
-    /// incremental round can resume.
+    /// Each entry states a boundary one scanned region read one piece to. A consumer
+    /// advancing an incremental read compares `creator` with `scanned_region`: they are
+    /// equal in a normal round, and differ after a region was split or merged, because
+    /// a file keeps the numbers of the region that allocated its rows.
     ///
     /// - `Some(seq)`: the query proved it safely read up to `seq`; downstream
     ///   may advance the checkpoint to this value.
@@ -704,7 +717,149 @@ pub struct RecordBatchMetrics {
 pub struct RegionWatermarkEntry {
     pub region_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub watermark: Option<u64>,
+    pub scanned_regions: Option<Vec<u64>>,
+}
+
+/// One piece a region's scan read, and the boundary it read that piece to.
+///
+/// `scanned_region` is the holder that ran the scan; `creator` is the region that allocated the
+/// sequence numbers of the piece; `seq_h` is the boundary the round completed the piece at, in
+/// the creator's own clock; `partition_expr` is the piece — the expression of the cursor shard the
+/// scan was asked for, `None` for a whole domain.
+///
+/// The figure states what the round **read**, not what it returned: a round that reads a range and
+/// finds no row in it has still read the range, and the rows written into it later are above the
+/// boundary it states. A piece the round did not prove it read to a boundary has no entry: a
+/// figure invented for it would be accepted as proof the round read rows it never saw.
+///
+/// A holder states its own whole domain when the round read that domain as a whole — which is a
+/// round that dispatched no piece of the holder's own numbering — and the pieces it dispatched
+/// otherwise.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PieceWatermark {
+    pub scanned_region: u64,
+    pub creator: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr: Option<String>,
+    pub seq_h: u64,
+}
+
+/// The name a scan registers its [`PieceWatermarkAccumulator`] under inside its plan metrics.
+pub const PIECE_WATERMARK_METRIC: &str = "piece_watermarks";
+
+/// States the boundaries one scanned region proved it read, per piece, and reports them when read.
+///
+/// A scan registers this as one of its plan metrics ([`Self::register`]) and states the boundary
+/// of every piece it dispatches before it runs ([`Self::state`]). The plan's metrics are only
+/// final once the scan ran to its end, which is when a consumer reads the report: a round that
+/// failed or stopped early never has its report read, so what a consumer sees is a round that
+/// completed every piece it stated.
+#[derive(Debug)]
+pub struct PieceWatermarkAccumulator {
+    /// The region that ran the scan.
+    scanned_region: u64,
+    state: Mutex<PieceWatermarkState>,
+}
+
+#[derive(Debug, Default)]
+struct PieceWatermarkState {
+    /// The boundary this scan read each piece to, keyed by the region that allocated the piece's
+    /// numbers and the expression of the piece. A whole domain is the `None` expression.
+    pieces: BTreeMap<(u64, Option<String>), u64>,
+}
+
+impl PieceWatermarkAccumulator {
+    /// Creates an accumulator for a scan of `scanned_region`.
+    pub fn new(scanned_region: u64) -> Self {
+        Self {
+            scanned_region,
+            state: Mutex::new(PieceWatermarkState::default()),
+        }
+    }
+
+    /// States that this scan reads the piece `(creator, partition_expr)` to `seq_h`.
+    pub fn state(&self, creator: u64, partition_expr: Option<&str>, seq_h: u64) {
+        let mut state = self.lock();
+        let stated = state
+            .pieces
+            .entry((creator, partition_expr.map(str::to_string)))
+            .or_default();
+        *stated = (*stated).max(seq_h);
+    }
+
+    /// Whether this scan states no piece at all.
+    pub fn is_empty(&self) -> bool {
+        self.lock().pieces.is_empty()
+    }
+
+    /// The report this scan states: one entry per piece, in creator and expression order.
+    pub fn report(&self) -> Vec<PieceWatermark> {
+        self.lock()
+            .pieces
+            .iter()
+            .map(|((creator, partition_expr), seq_h)| PieceWatermark {
+                scanned_region: self.scanned_region,
+                creator: *creator,
+                partition_expr: partition_expr.clone(),
+                seq_h: *seq_h,
+            })
+            .collect()
+    }
+
+    /// Registers this scan's report as one of `metrics_set`'s metrics.
+    pub fn register(self: &Arc<Self>, metrics_set: &ExecutionPlanMetricsSet) {
+        MetricBuilder::new(metrics_set).build(MetricValue::Custom {
+            name: PIECE_WATERMARK_METRIC.into(),
+            value: Arc::clone(self) as Arc<dyn CustomMetricValue>,
+        });
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PieceWatermarkState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Display for PieceWatermarkAccumulator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pieces of region {}", self.scanned_region)
+    }
+}
+
+impl CustomMetricValue for PieceWatermarkAccumulator {
+    fn new_empty(&self) -> Arc<dyn CustomMetricValue> {
+        Arc::new(Self::new(self.scanned_region))
+    }
+
+    /// Combining takes the greatest boundary of each piece: every registration of one scan shares
+    /// the same accumulator, and a piece stated twice states the same boundary or a wider one.
+    fn aggregate(&self, other: Arc<dyn CustomMetricValue + 'static>) {
+        let Some(other) = other.as_any().downcast_ref::<Self>() else {
+            return;
+        };
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        // Read the other side first so the two sides are never locked at once.
+        let pieces = other.lock().pieces.clone();
+        let mut state = self.lock();
+        for (piece, seq_h) in pieces {
+            let stated = state.pieces.entry(piece).or_default();
+            *stated = (*stated).max(seq_h);
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn is_eq(&self, other: &Arc<dyn CustomMetricValue>) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.report() == self.report())
+    }
 }
 
 /// Determines if a metric name represents a time measurement that should be formatted.
@@ -1975,8 +2130,134 @@ mod test {
         assert_eq!(read.plan_metrics[0].native, Some(tree));
     }
 
+    /// A scan states its report as one of its own metrics: a reader of the plan reads the boundary
+    /// of every piece the scan completed, without the report entering the flat figures of the plan
+    /// line.
     #[test]
-    fn test_recordbatch_metrics_skips_empty_region_watermarks_on_serialize() {
+    fn a_piece_watermark_metric_reports_what_each_piece_read() {
+        let plan = TestMetricsExec::new(
+            Schema::new(vec![ColumnSchema::new(
+                "a",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )])
+            .arrow_schema()
+            .clone(),
+        );
+        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
+        pieces.state(1, None, 9);
+        pieces.state(1, None, 4);
+        pieces.state(3, Some("piece"), 2);
+        pieces.register(&plan.metrics);
+
+        let metrics = collect_full_metrics(&plan, false, None);
+        assert_eq!(
+            metrics.piece_watermarks,
+            vec![
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 9,
+                },
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 3,
+                    partition_expr: Some("piece".to_string()),
+                    seq_h: 2,
+                },
+            ],
+            "each piece states one boundary, in creator and expression order, and of two \
+             statements of one key the greater is the one that holds"
+        );
+        assert!(
+            metrics.plan_metrics[0]
+                .metrics
+                .iter()
+                .all(|(name, _)| name != PIECE_WATERMARK_METRIC),
+            "the report is not one of the plan line's figures"
+        );
+
+        // A scan that dispatched no piece of its own states one boundary for its whole domain.
+        let whole_domain = Arc::new(PieceWatermarkAccumulator::new(3));
+        whole_domain.state(3, None, 12);
+        let whole_domain_plan = TestMetricsExec::new(Schema::new(vec![]).arrow_schema().clone());
+        whole_domain.register(&whole_domain_plan.metrics);
+        assert_eq!(
+            collect_full_metrics(&whole_domain_plan, false, None).piece_watermarks,
+            vec![PieceWatermark {
+                scanned_region: 3,
+                creator: 3,
+                partition_expr: None,
+                seq_h: 12,
+            }]
+        );
+    }
+
+    /// Every piece a scan dispatched has its own entry: a scan of two pieces of its own numbering
+    /// states both, and the whole domain it is held in is not one of them, because the round did
+    /// not read that domain as a whole.
+    #[test]
+    fn a_piece_watermark_metric_states_one_entry_per_dispatched_piece() {
+        let plan = TestMetricsExec::new(
+            Schema::new(vec![ColumnSchema::new(
+                "a",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )])
+            .arrow_schema()
+            .clone(),
+        );
+        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
+        pieces.state(3, Some("left"), 7);
+        pieces.state(3, Some("right"), 20);
+        pieces.register(&plan.metrics);
+
+        assert_eq!(
+            collect_full_metrics(&plan, false, None).piece_watermarks,
+            vec![
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 3,
+                    partition_expr: Some("left".to_string()),
+                    seq_h: 7,
+                },
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 3,
+                    partition_expr: Some("right".to_string()),
+                    seq_h: 20,
+                },
+            ],
+            "two dispatched pieces state two entries, each at the boundary read under it"
+        );
+    }
+
+    /// A scan that states no piece registers no report, so a plan line carries no empty statement.
+    #[test]
+    fn a_piece_watermark_metric_reports_nothing_when_the_scan_states_no_piece() {
+        let plan = TestMetricsExec::new(
+            Schema::new(vec![ColumnSchema::new(
+                "a",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )])
+            .arrow_schema()
+            .clone(),
+        );
+        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
+        assert!(pieces.is_empty());
+        pieces.register(&plan.metrics);
+
+        assert!(
+            collect_full_metrics(&plan, false, None)
+                .piece_watermarks
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_recordbatch_metrics_skips_empty_piece_watermarks_on_serialize() {
         let value = serde_json::to_value(RecordBatchMetrics::default()).unwrap();
         assert!(value.get("region_watermarks").is_none());
     }

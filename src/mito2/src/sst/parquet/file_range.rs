@@ -16,14 +16,14 @@
 //! is usually a row group in a parquet file.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::BitAnd;
+use std::ops::{BitAnd, BitAndAssign, BitOrAssign};
 use std::sync::Arc;
 
 use api::v1::{OpType, SemanticType};
 use common_telemetry::error;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
-use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray, BooleanBufferBuilder};
+use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::schema::Schema;
@@ -366,9 +366,10 @@ pub(crate) struct PartitionFilterContext {
     /// The piece cursors a physical-sequence read filters the file's rows with, compiled for
     /// per-row evaluation.
     ///
-    /// The pieces are slices of one region's value domain, so at most one of them selects a
-    /// given row, except a whole-domain piece ([`CreatorSliceFilter::filter`]), which selects
-    /// every row. Empty for every other read.
+    /// The pieces are slices of one region's value domain but they may overlap — two distinct
+    /// expressions can select one row, and a whole-domain piece
+    /// ([`CreatorSliceFilter::filter`]) selects every row — so a row is kept while any selecting
+    /// piece still owes it. Empty for every other read.
     pub(crate) creator_slices: Vec<CreatorSliceFilter>,
     /// The sequence range a row of this file takes when no piece expression selects it: the
     /// range every candidate piece carries, or `None` when the candidates disagree.
@@ -727,15 +728,15 @@ impl RangeBase {
     /// Computes the mask of rows this read still owes, resolved per row by the piece the row
     /// belongs to.
     ///
-    /// The pieces are slices of the file's region, so at most one of them selects a row: the
-    /// row is kept when its own sequence lies in that piece's range, which is why a file that
-    /// straddles several pieces delivers each row once, from the piece that row belongs to.
-    /// Bounding the whole file by one cursor cannot do that — the least advanced one
+    /// A file that straddles several pieces delivers each row once, from a piece that still owes
+    /// it. Bounding the whole file by one cursor cannot do that — the least advanced one
     /// re-delivers the rows a more advanced piece has already consumed, the most advanced one
     /// drops the rows a lagging piece still owes.
     ///
-    /// A piece that names no expression ([`CreatorSliceFilter::filter`]) selects every row, so a
-    /// row two pieces select is kept while either still owes it under its own range.
+    /// The pieces may overlap: two distinct expressions of one domain can select the same row,
+    /// and a piece that names no expression ([`CreatorSliceFilter::filter`]) selects every row. A
+    /// row is kept while **any** piece that selects it still owes it under its own range; one
+    /// piece's range never widens another's, and the ranges are never merged into one.
     ///
     /// A row no piece expression selects has no piece to attribute it to, so it takes
     /// [`PartitionFilterContext::fallback_range`], which exists only when every candidate
@@ -756,30 +757,33 @@ impl RangeBase {
         let slices = &partition_filter.creator_slices;
         let sequence_column = input.column(sequence_column_index(input.num_columns()));
 
-        // Per piece, the rows whose own sequence lies in the range it owes.
+        // Per piece, the rows its expression selects and the rows its own range still owes. A
+        // piece that names no expression is the region's whole value domain and selects every
+        // row, so it is materialized as such rather than special-cased per row.
+        let mut selected = Vec::with_capacity(slices.len());
         let mut owed = Vec::with_capacity(slices.len());
         for slice in slices {
+            selected.push(match &slice.filter {
+                Some(filter) => self.evaluate_partition_filter(record_batch, filter.as_ref())?,
+                None => BooleanBuffer::new_set(num_rows),
+            });
             owed.push(
                 slice
                     .range
                     .filter(sequence_column)
-                    .context(ComputeArrowSnafu)?,
-            );
-        }
-        // Per row, the piece whose expression selects it; `None` is a whole-domain piece, which
-        // selects every row.
-        let mut selected = Vec::with_capacity(slices.len());
-        for slice in slices {
-            selected.push(
-                slice
-                    .filter
-                    .as_ref()
-                    .map(|filter| self.evaluate_partition_filter(record_batch, filter.as_ref()))
-                    .transpose()?,
+                    .context(ComputeArrowSnafu)?
+                    .values()
+                    .clone(),
             );
         }
         let fallback = match &partition_filter.fallback_range {
-            Some(range) => Some(range.filter(sequence_column).context(ComputeArrowSnafu)?),
+            Some(range) => Some(
+                range
+                    .filter(sequence_column)
+                    .context(ComputeArrowSnafu)?
+                    .values()
+                    .clone(),
+            ),
             None => None,
         };
 
@@ -818,9 +822,50 @@ impl RangeBase {
                 };
             }
             kept.append(keep);
+        // A row is kept while any piece that selects it still owes it: `attributed` holds the
+        // rows some expression selects, `kept` the rows a selecting piece still owes. Pieces may
+        // overlap and a whole-domain piece selects every row, so resolving a row to one piece, or
+        // merging the pieces' ranges into one, would drop rows another piece still owes.
+        let mut attributed = BooleanBuffer::new_unset(num_rows);
+        let mut kept = BooleanBuffer::new_unset(num_rows);
+        for (selects, owes) in selected.iter().zip(&owed) {
+            attributed.bitor_assign(selects);
+            kept.bitor_assign(&selects.bitand(owes));
         }
 
-        Ok(kept.finish())
+        // A row the earlier filters excluded has no piece here: another region's row in a shared
+        // file is not this region's to deliver, however this region's pieces are bounded.
+        let mut unattributed = !&attributed;
+        unattributed.bitand_assign(surviving);
+        kept.bitand_assign(surviving);
+
+        let region_id = self.read_format.metadata().region_id;
+        if partition_filter.piece_fenced {
+            if let Some(row) = unattributed.set_indices().next() {
+                return InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "row {} of {num_rows} of a file of region {region_id} is selected by no \
+                         fenced piece, so the read cannot tell which piece owes it",
+                        row + 1
+                    ),
+                }
+                .fail();
+            }
+        } else if let Some(fallback) = &fallback {
+            kept.bitor_assign(&fallback.bitand(&unattributed));
+        } else if let Some(row) = unattributed.set_indices().next() {
+            // The reader states no fallback exactly while the candidates disagree, which the
+            // refusal proves.
+            agreed_piece_rows_or_refuse(
+                region_id,
+                &format!("a file of region {region_id}"),
+                slices,
+                &format!("row {} of {num_rows} matches no candidate piece", row + 1),
+            )?;
+        }
+
+        Ok(kept)
     }
 
     /// Projects the input `RecordBatch` to match the given schema.

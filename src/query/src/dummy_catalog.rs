@@ -1227,6 +1227,36 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
     }
 
+    /// A physical piece read of a region the payload never named is the normal state after a
+    /// split: its rows belong to the creators that allocated them, so the read needs no floor of
+    /// its own — the engine supplies the bottom of the sequence space itself.
+    #[test]
+    fn test_scan_request_from_sequence_range_names_an_unseen_region_from_the_bottom() {
+        let region_id = test_region_id();
+        let creator_region_id = RegionId::new(region_id.table_id(), 2);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                creator_region_id.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert_eq!(request.memtable_min_sequence, None);
+        assert_eq!(request.memtable_max_sequence, Some(60));
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                creator_region_id.as_u64(),
+                vec![CursorShard::whole_domain(creator_region_id.as_u64(), 10).with_until(20)]
+            )]),
+            "the creator's pieces are carried as stated"
+        );
+    }
+
     #[test]
     fn test_scan_request_from_query_context_rejects_invalid_incremental_json() {
         let region_id = test_region_id();
@@ -1265,6 +1295,121 @@ mod tests {
             .and(partition_col("k0").lt(Operand::Value(Value::UInt64(hi))))
             .as_json_str()
             .unwrap()
+    }
+
+    /// A fenced query context: `holder` is planned to read the pieces `pieces` names, each
+    /// stated by the payload with its own bounds.
+    fn fenced_context(
+        planned: &[(RegionId, RegionId, Option<String>)],
+        pieces: &[(RegionId, Option<String>, u64, u64)],
+    ) -> QueryContext {
+        let mut by_creator: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+        for (creator, expr, after, until) in pieces {
+            by_creator
+                .entry(creator.as_u64())
+                .or_default()
+                .push(serde_json::json!({"expr": expr, "seq": after, "until": until}));
+        }
+        let payload = by_creator
+            .into_iter()
+            .map(|(creator, shards)| {
+                (
+                    creator.to_string(),
+                    serde_json::json!({"version": 2, "shards": shards}),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut holders: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for (holder, creator, expr) in planned {
+            holders
+                .entry(holder.as_u64().to_string())
+                .or_default()
+                .push(serde_json::json!({"creator": creator.as_u64(), "expr": expr}));
+        }
+        QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_PIECE_FENCED.to_string(),
+                ),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    serde_json::to_string(&payload).unwrap(),
+                ),
+                (
+                    FLOW_PIECE_HOLDERS.to_string(),
+                    serde_json::to_string(&holders).unwrap(),
+                ),
+                (FLOW_RETURN_REGION_SEQ.to_string(), "true".to_string()),
+            ]))
+            .build()
+    }
+
+    /// A fenced scan carries exactly the pieces its holder was planned for, each with the bounds
+    /// the payload states, and it is marked fenced so the engine enforces them.
+    #[test]
+    fn test_scan_request_from_fenced_context_carries_only_its_holders_pieces() {
+        let holder = test_region_id();
+        let creator = RegionId::new(holder.table_id(), 2);
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let query_ctx = fenced_context(
+            &[
+                (holder, creator, Some(low.clone())),
+                (holder, creator, Some(high.clone())),
+                (holder, holder, None),
+            ],
+            &[
+                (creator, Some(low.clone()), 10, 20),
+                (creator, Some(high.clone()), 30, 45),
+                (holder, None, 0, 60),
+            ],
+        );
+
+        let request = scan_request_from_query_context(holder, &query_ctx).unwrap();
+
+        assert!(request.piece_fenced);
+        assert!(request.read_row_sequence);
+        assert!(request.exact_sequence_range);
+        assert_eq!(request.memtable_min_sequence, None);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([
+                (
+                    holder.as_u64(),
+                    vec![CursorShard::whole_domain(holder.as_u64(), 0).with_until(60)]
+                ),
+                (
+                    creator.as_u64(),
+                    vec![
+                        CursorShard::new(creator.as_u64(), Some(low), 10).with_until(20),
+                        CursorShard::new(creator.as_u64(), Some(high), 30).with_until(45),
+                    ]
+                ),
+            ]),
+            "each holder reads its own pieces, bounds stated"
+        );
+        assert!(
+            request.snapshot_on_scan,
+            "a fenced round states no holder snapshot: the read binds its own"
+        );
+    }
+
+    /// A source region the selection does not plan is refused before it opens anything: it would
+    /// otherwise read a fence it was never planned for.
+    #[test]
+    fn test_scan_request_from_fenced_context_refuses_an_unplanned_source_region() {
+        let holder = test_region_id();
+        let other = RegionId::new(holder.table_id(), 2);
+        let query_ctx = fenced_context(&[(other, other, None)], &[(other, None, 0, 10)]);
+
+        let err = scan_request_from_query_context(holder, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert!(
+            err.to_string().contains("not planned"),
+            "the refusal names the unplanned region: {err}"
+        );
     }
 
     /// A `sequence_range` query context that opts into a physical row-sequence read.
@@ -1325,8 +1470,8 @@ mod tests {
             BTreeMap::from([(
                 region_id.as_u64(),
                 vec![
-                    CursorShard::new(Some(low), 10).with_until(20),
-                    CursorShard::new(Some(high), 30).with_until(45),
+                    CursorShard::new(region_id.as_u64(), Some(low), 10).with_until(20),
+                    CursorShard::new(region_id.as_u64(), Some(high), 30).with_until(45),
                 ]
             )])
         );
@@ -1359,11 +1504,13 @@ mod tests {
             BTreeMap::from([
                 (
                     region_id.as_u64(),
-                    vec![CursorShard::whole_domain(5).with_until(50)]
+                    vec![CursorShard::whole_domain(region_id.as_u64(), 5).with_until(50)]
                 ),
                 (
                     foreign_region_id.as_u64(),
-                    vec![CursorShard::new(Some(low), 2).with_until(900)]
+                    vec![
+                        CursorShard::new(foreign_region_id.as_u64(), Some(low), 2).with_until(900)
+                    ]
                 ),
             ]),
             "the holder's snapshot and floor bound only the rows the holder allocated"
@@ -1387,7 +1534,10 @@ mod tests {
         assert!(request.read_row_sequence);
         assert_eq!(
             shards_of(&request),
-            BTreeMap::from([(region_id.as_u64(), vec![CursorShard::whole_domain(10)])])
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![CursorShard::whole_domain(region_id.as_u64(), 10)]
+            )])
         );
         assert_eq!(request.memtable_min_sequence, Some(10));
         assert_eq!(request.memtable_max_sequence, Some(42));
@@ -1720,7 +1870,47 @@ mod tests {
             shards_of(&request),
             BTreeMap::from([(
                 region_id.as_u64(),
-                vec![CursorShard::new(Some(low), 10).with_until(20)]
+                vec![CursorShard::new(region_id.as_u64(), Some(low), 10).with_until(20)]
+            )])
+        );
+    }
+
+    /// A full or bootstrap round states pieces without an incremental mode: the scan reads the
+    /// physical sequence so each delivered row is reported under its piece, and states no exact
+    /// range, so no row is bounded by a cursor it states.
+    #[test]
+    fn test_scan_request_from_a_full_round_context_states_pieces_without_a_bound() {
+        let region_id = test_region_id();
+        let low = slice_expr(0, 50);
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (FLOW_RETURN_REGION_SEQ.to_string(), "true".to_string()),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(
+                        r#"{{"{}":{{"version":2,"shards":[{{"expr":{},"seq":10}}]}}}}"#,
+                        region_id.as_u64(),
+                        serde_json::to_string(&low).unwrap()
+                    ),
+                ),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(
+            !request.exact_sequence_range,
+            "a full round states no range to bound its pieces with"
+        );
+        assert_eq!(request.memtable_min_sequence, None);
+        assert!(request.snapshot_on_scan);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![CursorShard::new(region_id.as_u64(), Some(low), 10)]
             )])
         );
     }

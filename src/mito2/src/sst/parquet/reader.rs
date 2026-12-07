@@ -62,7 +62,7 @@ use crate::error::{
     SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
-use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows, agreed_piece_rows_or_refuse};
+use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -819,6 +819,11 @@ impl ParquetReaderBuilder {
                 piece_exprs.clear();
                 piece_exprs.extend(agreed.map(|range| (None, range)));
                 break;
+                // An identity that names no expression selects the whole value domain, exactly
+                // as an absent one does: the piece takes part in the per-row rule as a filter of
+                // its own instead of collapsing the candidates into a piece they did not state.
+                piece_exprs.push((None, cursor.rows_owed()));
+                continue;
             };
             expr.collect_column_names(&mut referenced_columns);
             piece_exprs.push((Some(expr), cursor.rows_owed()));
@@ -3046,6 +3051,8 @@ mod tests {
         for (cursors, expected_rows) in [
             (vec![CursorShard::whole_domain(0)], 5),
             (vec![CursorShard::new(Some(String::new()), 0)], 5),
+            (vec![CursorShard::whole_domain(0, 0)], 5),
+            (vec![CursorShard::new(0, Some(String::new()), 0)], 5),
         ] {
             // No predicate: the region filter of the reader is the only statement about the
             // file's value domains.

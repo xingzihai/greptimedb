@@ -50,9 +50,45 @@ pub(crate) fn piece_identity(lo: &str, hi: &str) -> String {
     piece(lo, hi).as_json_str().unwrap()
 }
 
+/// A shard of the group it is filed under.
+///
+/// [`piece_scan`], [`piece_scan_creators`] and [`fenced_piece_scan`] state each shard's creator
+/// as the key of the group they place it in, so a test states a piece's expression and cursor
+/// and leaves the creator to the map. A test that builds a map itself states the creator itself
+/// ([`CursorShard::new`]).
+pub(crate) fn piece_shard(partition_expr: Option<String>, seq: u64) -> CursorShard {
+    CursorShard::new(0, partition_expr, seq)
+}
+
+/// A whole-domain shard of the group it is filed under ([`piece_shard`]).
+pub(crate) fn whole_domain_shard(seq: u64) -> CursorShard {
+    piece_shard(None, seq)
+}
+
+/// Files `shards` under `creator`, which is the creator each of them states.
+pub(crate) fn grouped(
+    creators: impl IntoIterator<Item = (RegionId, Vec<CursorShard>)>,
+) -> BTreeMap<u64, Vec<CursorShard>> {
+    creators
+        .into_iter()
+        .map(|(region, shards)| {
+            (
+                region.as_u64(),
+                shards
+                    .into_iter()
+                    .map(|shard| CursorShard {
+                        creator: region.as_u64(),
+                        ..shard
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
 /// The cursor of the piece `tag_0 in [lo, hi)` consumed up to `seq`.
 pub(crate) fn piece_cursor(lo: &str, hi: &str, seq: u64) -> CursorShard {
-    CursorShard::new(Some(piece_identity(lo, hi)), seq)
+    piece_shard(Some(piece_identity(lo, hi)), seq)
 }
 
 /// A physical-sequence read of `region` filtered by the pieces of `creator`'s domain, bounded by
@@ -68,7 +104,41 @@ pub(crate) fn piece_scan(
         read_row_sequence: true,
         memtable_min_sequence: Some(min),
         memtable_max_sequence: Some(max),
-        creator_cursor_shards: Some(Arc::new(BTreeMap::from([(creator.as_u64(), shards)]))),
+        creator_cursor_shards: Some(Arc::new(grouped([(creator, shards)]))),
+        ..Default::default()
+    }
+}
+
+/// A physical-sequence read of several creators at once, each bounded by its own pieces.
+pub(crate) fn piece_scan_creators(
+    creators: impl IntoIterator<Item = (RegionId, Vec<CursorShard>)>,
+    min: u64,
+    max: u64,
+) -> ScanRequest {
+    ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        memtable_min_sequence: Some(min),
+        memtable_max_sequence: Some(max),
+        creator_cursor_shards: Some(Arc::new(grouped(creators))),
+        ..Default::default()
+    }
+}
+
+/// A piece-fenced read of `region`: every piece states its upper bound, and the read delivers
+/// only rows of those pieces and states only the pieces it was asked for.
+pub(crate) fn fenced_piece_scan(
+    creators: impl IntoIterator<Item = (RegionId, Vec<CursorShard>)>,
+    min: u64,
+    max: u64,
+) -> ScanRequest {
+    ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        piece_fenced: true,
+        memtable_min_sequence: Some(min),
+        memtable_max_sequence: Some(max),
+        creator_cursor_shards: Some(Arc::new(grouped(creators))),
         ..Default::default()
     }
 }
@@ -168,6 +238,54 @@ pub(crate) async fn scan_error(
     }
 }
 
+/// The error opening `request` states, for a refusal that must not wait for a row to be read.
+pub(crate) async fn scan_open_error(
+    engine: &MitoEngine,
+    region: RegionId,
+    request: ScanRequest,
+) -> Error {
+    match engine.scan_batch(region, request, true).await {
+        Ok(_) => panic!("a read that cannot serve its pieces must be refused before it opens"),
+        Err(err) => err,
+    }
+}
+
+/// Drains a scan the way a plan node runs one, and returns the piece watermarks it reported.
+pub(crate) async fn scan_piece_watermarks(
+    engine: &MitoEngine,
+    region: RegionId,
+    request: ScanRequest,
+) -> Vec<PieceWatermark> {
+    let scanner = engine.handle_query(region, request).await.unwrap();
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let mut stream = scanner
+        .scan_partition(&QueryScanContext::default(), &metrics_set, 0)
+        .unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+    piece_watermarks_of(&metrics_set)
+}
+
+/// The report the scan registered among `metrics_set`, read the way a consumer of the plan's
+/// metrics reads it.
+fn piece_watermarks_of(metrics_set: &ExecutionPlanMetricsSet) -> Vec<PieceWatermark> {
+    metrics_set
+        .clone_inner()
+        .aggregate_by_name()
+        .iter()
+        .filter_map(|metric| match metric.value() {
+            MetricValue::Custom { name, value } if name.as_ref() == PIECE_WATERMARK_METRIC => Some(
+                value
+                    .as_any()
+                    .downcast_ref::<PieceWatermarkAccumulator>()
+                    .map(PieceWatermarkAccumulator::report)
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 /// A region's own file holding rows of two pieces is split by the expression each row satisfies:
 /// the rows of the piece consumed up to 5 are not delivered again, and the row at 6 of the piece
 /// consumed up to 2 still is. Bounding the whole file by one cursor cannot do that — the least
@@ -178,7 +296,7 @@ async fn test_piece_scan_splits_own_file_rows_by_their_expression() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -241,7 +359,7 @@ async fn test_piece_scan_reads_the_piece_column_without_projecting_it() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -287,6 +405,7 @@ async fn test_piece_scan_keeps_a_row_owed_by_any_selecting_piece() {
 
     let region = RegionId::new(1, 1);
     let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
         region,
@@ -340,6 +459,7 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
 
     let region = RegionId::new(1, 1);
     let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
         region,
@@ -375,6 +495,1285 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
         "a row two overlapping pieces select is delivered once while either still owes it, and \
          omitted once both ranges exclude it"
     );
+
+    // Both pieces unbounded: every row exists, both expressions select it, and the rows are
+    // numbered 1..8 in timestamp order.
+    let rows = scan_row_sequences(
+        &engine,
+        region,
+        piece_scan(
+            region,
+            vec![piece_cursor("0", "8", 0), piece_cursor("5", "9", 0)],
+            0,
+            20,
+        ),
+    )
+    .await;
+    assert_eq!(
+        all_rows, rows,
+        "every row of tag 7 is selected by both expressions and numbered 1..8"
+    );
+
+    let rows = scan_row_sequences(&engine, region, piece_scan(region, shards(), 0, 20)).await;
+    assert_eq!(
+        expected, rows,
+        "a row two overlapping pieces select is delivered once while either still owes it, and \
+         omitted once both ranges exclude it"
+    );
+}
+
+/// A physical read of the region's own numbering reports the boundary the region has committed,
+/// not the snapshot it was given: the rows a round returns say nothing about the range it read,
+/// and a round that read `(3, 20]` of a region that committed 7 completed 7.
+#[tokio::test]
+async fn test_piece_scan_reports_the_boundary_the_region_committed() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_reports_committed").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 1..=7, timestamped 0..=6000.
+            rows: test_util::build_rows_for_key("1", 0, 7, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Consumed up to 3, read up to 20, and the region committed 7: the round completed (3, 7].
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(region, vec![whole_domain_shard(3)], 0, 20),
+    )
+    .await;
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 7,
+        }],
+        report,
+        "a physical read of its own numbering reports what the region committed in its own clock, \
+         not the snapshot the read was given"
+    );
+}
+
+/// A memtable holds rows the region itself allocated, so a round that read 1..=5 from a flushed
+/// file and 6..=10 from the memtable reports the same boundary as one that read only files: both
+/// are the region's own numbering, and the figure is what it committed, not what either source
+/// returned.
+#[tokio::test]
+async fn test_piece_scan_reports_the_memtable_piece_at_the_committed_boundary() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_reports_memtable").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            // Rows numbered 1..=5, timestamped 0..=4000.
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 6..=10, timestamped 5000..=9000.
+            rows: test_util::build_rows_for_key("1", 5, 10, 0),
+        },
+    )
+    .await;
+
+    // Consumed up to 0, read up to 20: the file delivers 1..=5 and the memtable 6..=10.
+    let first = piece_scan(region, vec![whole_domain_shard(0)], 0, 20);
+    let rows = scan_row_sequences(&engine, region, first.clone()).await;
+    assert_eq!(
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        rows.iter()
+            .map(|(_, sequence)| *sequence)
+            .collect::<Vec<_>>(),
+        "the file delivers 1..=5 and the memtable 6..=10"
+    );
+
+    let report = scan_piece_watermarks(&engine, region, first.clone()).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 10,
+        }],
+        report,
+        "the memtable rows are the holder's own numbering, so the report states the 10 the region \
+         committed rather than the 5 only the file holds"
+    );
+
+    // The next round reads above what the first one reported, so the rows it already delivered
+    // are not delivered a second time.
+    let second = piece_scan(region, vec![whole_domain_shard(10)], 10, 20);
+    let rows = scan_row_sequences(&engine, region, second.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round above the reported bound delivers nothing again, got {rows:?}"
+    );
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 10,
+        }],
+        scan_piece_watermarks(&engine, region, second).await,
+        "a round that started above everything the region committed still states 10: the region \
+         has written nothing above it, so a cursor at the snapshot it was given would skip the \
+         rows committed into that range later"
+    );
+}
+
+/// A file a repartition moved keeps the numbers its creator allocated, so the region holding it
+/// reports them in the creator's clock while its own file stays in its own: a consumer tells the
+/// two apart by `creator`, which is how it notices the split.
+#[tokio::test]
+async fn test_piece_scan_reports_an_adopted_file_in_its_creators_clock() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_adopted_file_clock").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // Two rows this region allocated, numbered 1 and 2.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Nine rows the creator allocated, numbered 1..=9 and left where it wrote them.
+    create_region(&engine, creator, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    // The creator consumed up to 5, so 6..=9 is what its file delivered. This region states no
+    // cursor of its own, so its own file is bounded by the read's `(0, 20]` alone.
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(creator, vec![whole_domain_shard(5)], 0, 20),
+    )
+    .await;
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: None,
+                seq_h: 9,
+            },
+        )
+        .await;
+        if flush {
+            test_util::flush_region(&engine, region, None).await;
+        }
+
+/// A report mirrors the request, not the file it read: the creator was asked for its whole domain,
+/// so the boundary its file states is reported under that piece — neither the domain its file was
+/// written in nor the holder's. The holder's own rows state the holder's own domain, which no piece
+/// of this request names.
+#[tokio::test]
+async fn test_piece_scan_reports_a_foreign_file_under_the_requested_piece() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_holder_domain").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let holder_domain = piece("0", "9");
+
+    // Two rows this region allocated, held under `[0, 9)`.
+    let schema = create_region_in_domain(&engine, region, &holder_domain).await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Nine rows the creator allocated and wrote under `[0, 5)`, left where it wrote them.
+    create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    // The creator consumed up to 5, so 6..=9 is what its file delivered.
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(creator, vec![whole_domain_shard(5)], 0, 20),
+    )
+    .await;
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: None,
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(holder_domain.as_json_str().unwrap()),
+                seq_h: 2,
+            },
+        ],
+        report,
+        "a foreign file reports its creator's numbers under the piece the request named, not under \
+         the domain its creator wrote it in, and not under the holder's"
+    );
+}
+
+/// One creator region can be asked for several pieces of its domain at once. Each is read and
+/// reported separately, and a piece without a bound of its own states the boundary the files of
+/// its creator state — one entry per requested piece, never one entry for the file as a whole.
+#[tokio::test]
+async fn test_piece_scan_reports_each_requested_piece_of_one_creator() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_requested_pieces").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let holder_domain = piece("0", "9");
+
+    // Five rows of the piece `[0, 5)` numbered 1..=5 and the row of the piece `[5, 9)` numbered 6,
+    // left where their creator wrote them.
+    let schema = create_region_in_domain(&engine, creator, &holder_domain).await;
+    put_two_pieces(&engine, creator, &schema).await;
+    test_util::flush_region(&engine, creator, None).await;
+
+    create_region_in_domain(&engine, region, &holder_domain).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+    let round = piece_scan(
+        creator,
+        vec![
+            piece_shard(Some(left.clone()), 3),
+            piece_shard(Some(right.clone()), 0),
+        ],
+        0,
+        20,
+    );
+    let rows = scan_row_sequences(&engine, region, round.clone()).await;
+    assert_eq!(
+        vec![(3000, 4), (4000, 5), (5000, 6)],
+        rows,
+        "each requested piece delivers the rows above its own cursor: 4 and 5 of `[0, 5)`, and 6 \
+         of `[5, 9)`"
+    );
+
+    let report = scan_piece_watermarks(&engine, region, round).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(holder_domain.as_json_str().unwrap()),
+                seq_h: 0,
+            },
+        ],
+        report,
+        "each requested piece reports the boundary its creator's file states, which both are read \
+         to, and the holder that has committed nothing of its own states 0 under its own domain"
+    );
+}
+
+/// A read that keeps no per-row sequence says nothing about a piece: it read everything the region
+/// had up to the sequence it opened at, capped by what the region has committed, which is one bound
+/// for its whole domain.
+#[tokio::test]
+async fn test_legacy_scan_reports_one_whole_domain_bound() {
+    let mut env = TestEnv::with_prefix("test_legacy_scan_reports_whole_domain").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_two_pieces(&engine, region, &schema).await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let report = scan_piece_watermarks(&engine, region, legacy_scan(1, 20)).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 6,
+        }],
+        report,
+        "a read without the physical-sequence opt-in reports what its holder committed, not the \
+         snapshot it was given"
+    );
+
+    // The same holds when the scan delivers nothing at all.
+    let empty = RegionId::new(1, 2);
+    create_region(&engine, empty, "primary_key").await;
+    let report = scan_piece_watermarks(&engine, empty, legacy_scan(0, 11)).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: empty.as_u64(),
+            creator: empty.as_u64(),
+            partition_expr: None,
+            seq_h: 0,
+        }],
+        report,
+        "a holder that committed nothing states 0, above which no row of it exists yet"
+    );
+}
+
+/// One split round on the real engine, end to end: the holder reads the file its creator left it
+/// exactly where that creator's cursor stopped, reports the boundary it read each piece to, and the
+/// next round continues from those reported numbers. The consumed rows are not replayed, the live ones are not
+/// lost, and the holder's own rows keep advancing in the holder's own clock.
+#[tokio::test]
+async fn test_split_round_advances_by_the_reported_watermarks() {
+    let mut env = TestEnv::with_prefix("test_split_round_advances").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    // The region `1::0` split into `1::1`, which now holds the file where its creator wrote it.
+    let creator = RegionId::new(1, 0);
+    let holder = RegionId::new(1, 1);
+    let holder_domain = piece("0", "9");
+    let holder_expr = piece_identity("0", "9");
+
+    // Nine rows numbered 1..=9 by their creator, written under the creator's domain `[0, 5)`.
+    let schema = create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    let file = only_file(&engine, creator);
+    assert_eq!(
+        creator, file.region_id,
+        "the file belongs to the region that allocated its rows' numbers"
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        file.physical_row_sequence_proof(),
+        "the creator's flush states the numbers its bytes carry"
+    );
+
+    let holder_schema = create_region_in_domain(&engine, holder, &holder_domain).await;
+    adopt_file(&engine, holder, file);
+
+    // The creator consumed up to 5 before the split, so its file owes 6..=9. The holder allocated
+    // no number of its own yet, so its own domain is `(0, 0]` — below every number of the file.
+    let own_cursor = committed_sequence(&engine, holder);
+    assert_eq!(
+        0, own_cursor,
+        "the holder's own clock starts at zero and adopting a file allocates no number"
+    );
+    let piece_of = |region: RegionId, seq: u64| {
+        CursorShard::new(region.as_u64(), Some(holder_expr.clone()), seq)
+    };
+    let creator_piece = |seq: u64| piece_of(creator, seq);
+
+    // Round 1: the consumed rows 1..=5 are not replayed, the live rows 6..=9 are delivered although
+    // the holder's own bound sits below them, and the report states where each piece stopped.
+    let round1 = piece_scan(creator, vec![creator_piece(5)], own_cursor, own_cursor);
+    let rows = scan_row_sequences(&engine, holder, round1.clone()).await;
+    assert_eq!(
+        vec![(5000, 6), (6000, 7), (7000, 8), (8000, 9)],
+        rows,
+        "the round delivers exactly the rows above the creator's cursor: 1..=5 are consumed and \
+         not replayed, 6..=9 are live and not lost"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round1).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: 0,
+            },
+        ],
+        report,
+        "the report states the boundary the creator's file ends at, in the creator's clock and \
+         under the piece the round requested, and what the holder itself committed"
+    );
+
+    // Round 2 starts from what round 1 reported, so the creator's file owes nothing.
+    let reported_creator = watermark_of(&report, creator);
+    let reported_own = watermark_of(&report, holder);
+    assert_eq!(
+        9, reported_creator,
+        "round 1 read the creator's file to the boundary it states, which is where round 2 \
+         starts"
+    );
+    let round2 = piece_scan(
+        creator,
+        vec![creator_piece(reported_creator)],
+        reported_own,
+        reported_own,
+    );
+    let rows = scan_row_sequences(&engine, holder, round2.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round that starts where the reported watermark stopped has nothing to replay, got \
+         {rows:?}"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round2).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: reported_creator,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: reported_own,
+            },
+        ],
+        report,
+        "a round that read nothing new states the creator's file at the boundary it still ends \
+         at, and the holder's own domain at what it committed"
+    );
+
+    // The holder keeps writing in its own clock: two rows numbered 1 and 2 by the holder itself.
+    test_util::put_rows(
+        &engine,
+        holder,
+        Rows {
+            schema: holder_schema,
+            rows: test_util::build_rows_for_key("1", 9, 11, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, holder, None).await;
+    let own_upper = committed_sequence(&engine, holder);
+    assert_eq!(
+        2, own_upper,
+        "the two rows the holder wrote are numbered 1 and 2 in its own clock"
+    );
+
+    // The next round states both cursors: the creator's reported watermark and the holder's own.
+    let mut round3 = piece_scan(
+        creator,
+        vec![creator_piece(reported_creator)],
+        reported_own,
+        own_upper,
+    );
+    round3.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
+        (creator.as_u64(), vec![piece_of(creator, reported_creator)]),
+        (holder.as_u64(), vec![piece_of(holder, reported_own)]),
+    ])));
+    let rows = scan_row_sequences(&engine, holder, round3.clone()).await;
+    assert_eq!(
+        vec![(9000, 1), (10000, 2)],
+        rows,
+        "the next round delivers only the rows the holder wrote after the split, in its own \
+         numbering, and replays nothing of the creator's file"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round3).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(holder_expr),
+                seq_h: 2,
+            },
+        ],
+        report,
+        "the holder's own piece advances to what the holder committed, and the creator's file is \
+         still read to the boundary it states"
+    );
+}
+
+/// A region that never left its own domain keeps one cursor per piece: the rows of `[0, 5)` above
+/// 3 and the rows of `[5, 9)` above 6 are delivered separately, each piece reports the boundary the
+/// region committed under its own expression, and the round that starts from those two reported
+/// numbers delivers nothing again. One piece's progress never clips another piece's rows.
+#[tokio::test]
+async fn test_piece_scan_keeps_each_own_piece_cursor_across_rounds() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_own_piece_cursors").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            // Rows numbered 1..=5, all inside `[0, 5)`.
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 6..=10, all inside `[5, 9)`.
+            rows: test_util::build_rows_for_key("6", 5, 10, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let round = |left_seq: u64, right_seq: u64| {
+        piece_scan(
+            region,
+            vec![
+                piece_shard(Some(left.clone()), left_seq),
+                piece_shard(Some(right.clone()), right_seq),
+            ],
+            0,
+            10,
+        )
+        .await;
+        assert_eq!(
+            all_rows, rows,
+            "region {region} ({format}, flushed: {flush}): every row of tag 7 is selected by both \
+             expressions and numbered 1..8"
+        );
+
+    let first = round(3, 6);
+    let rows = scan_row_sequences(&engine, region, first.clone()).await;
+    assert_eq!(
+        vec![
+            (3000, 4),
+            (4000, 5),
+            (6000, 7),
+            (7000, 8),
+            (8000, 9),
+            (9000, 10)
+        ],
+        rows,
+        "each piece delivers the rows above its own cursor: 4 and 5 of `[0, 5)`, and 7..=10 of \
+         `[5, 9)`"
+    );
+
+    let report = scan_piece_watermarks(&engine, region, first).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 10,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 10,
+            },
+        ],
+        report,
+        "each piece reports the boundary the region committed, whatever rows of it the round \
+         returned"
+    );
+
+    let second = round(
+        watermark_of_piece(&report, region, &left),
+        watermark_of_piece(&report, region, &right),
+    );
+    let rows = scan_row_sequences(&engine, region, second.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round started from both reported pieces has nothing to replay, got {rows:?}"
+    );
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 10,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 10,
+            },
+        ],
+        scan_piece_watermarks(&engine, region, second).await,
+        "the round names the pieces it dispatched again, each at the boundary it was read to"
+    );
+}
+
+/// A holder reads two files of two creators, each file written under its creator's own expression:
+/// a request that names the holder's piece for both bounds each creator's rows by that creator's
+/// cursor and reports them in that creator's clock. No creator's progress decides another's rows,
+/// and the round started from the report replays nothing.
+#[tokio::test]
+async fn test_piece_scan_keeps_each_creator_cursor_of_two_adopted_files() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_two_creators").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let first_creator = RegionId::new(1, 0);
+    let second_creator = RegionId::new(1, 2);
+    let holder_domain = piece("0", "9");
+    let expr = piece_identity("0", "9");
+
+    // Nine rows numbered 1..=9 by their creator under its own `[0, 5)`.
+    let schema = create_region_in_domain(&engine, first_creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        first_creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, first_creator, None).await;
+    let first_file = only_file(&engine, first_creator);
+
+    // Four rows numbered 1..=4 by their creator under its own `[0, 9)`.
+    let schema = create_region_in_domain(&engine, second_creator, &holder_domain).await;
+    test_util::put_rows(
+        &engine,
+        second_creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 4, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, second_creator, None).await;
+    let second_file = only_file(&engine, second_creator);
+
+    create_region_in_domain(&engine, holder, &holder_domain).await;
+    adopt_file(&engine, holder, first_file);
+    adopt_file(&engine, holder, second_file);
+
+    let round = |first_seq: u64, second_seq: u64| {
+        piece_scan_creators(
+            [
+                (
+                    first_creator,
+                    vec![piece_shard(Some(expr.clone()), first_seq)],
+                ),
+                (
+                    second_creator,
+                    vec![piece_shard(Some(expr.clone()), second_seq)],
+                ),
+            ],
+            0,
+            0,
+        )
+    };
+
+    let first = round(5, 2);
+    let rows = scan_row_sequences(&engine, holder, first.clone()).await;
+    assert_eq!(
+        vec![
+            (2000, 3),
+            (3000, 4),
+            (5000, 6),
+            (6000, 7),
+            (7000, 8),
+            (8000, 9)
+        ],
+        rows,
+        "each creator's file delivers the rows above that creator's own cursor: 6..=9 of the \
+         first and 3, 4 of the second"
+    );
+
+    let report = scan_piece_watermarks(&engine, holder, first).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: first_creator.as_u64(),
+                partition_expr: Some(expr.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(expr.clone()),
+                seq_h: 0,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: second_creator.as_u64(),
+                partition_expr: Some(expr.clone()),
+                seq_h: 4,
+            },
+        ],
+        report,
+        "each creator reports the boundary its own file states under the piece the request named, \
+         and the holder that has committed nothing states 0"
+    );
+
+    let second = round(
+        watermark_of(&report, first_creator),
+        watermark_of(&report, second_creator),
+    );
+    let rows = scan_row_sequences(&engine, holder, second.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round started from both reported creators has nothing to replay, got {rows:?}"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: first_creator.as_u64(),
+                partition_expr: Some(expr.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(expr.clone()),
+                seq_h: 0,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: second_creator.as_u64(),
+                partition_expr: Some(expr),
+                seq_h: 4,
+            },
+        ],
+        scan_piece_watermarks(&engine, holder, second).await,
+        "the round that read nothing new states the same boundaries, in creator order"
+    );
+}
+
+/// A merged holder keeps a file it wrote and one it adopted under the same expression: both fall
+/// in the left half of its domain, and the request names that half for both creators. Each
+/// creator's rows are bounded by that creator's cursor and reported in that creator's own clock,
+/// so one expression under two creators never mixes their progress; the round started from the
+/// report replays nothing.
+#[tokio::test]
+async fn test_piece_scan_keeps_two_creators_of_one_piece_apart() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_merged_creators").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let holder_domain = piece("0", "9");
+    let left_domain = piece("0", "5");
+    let left = piece_identity("0", "5");
+
+    // Five rows the holder wrote itself, numbered 1..=5 in its own left half.
+    let schema = create_region_in_domain(&engine, holder, &holder_domain).await;
+    test_util::put_rows(
+        &engine,
+        holder,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, holder, None).await;
+
+    // Nine rows the creator wrote under `[0, 5)`, left where it wrote them and adopted by the
+    // holder.
+    let schema = create_region_in_domain(&engine, creator, &left_domain).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    adopt_file(&engine, holder, only_file(&engine, creator));
+
+    let round = |holder_seq: u64, creator_seq: u64| {
+        piece_scan_creators(
+            [
+                (holder, vec![piece_shard(Some(left.clone()), holder_seq)]),
+                (creator, vec![piece_shard(Some(left.clone()), creator_seq)]),
+            ],
+            0,
+            5,
+        )
+    };
+
+    let first = round(3, 5);
+    let rows = scan_row_sequences(&engine, holder, first.clone()).await;
+    assert_eq!(
+        vec![
+            (3000, 4),
+            (4000, 5),
+            (5000, 6),
+            (6000, 7),
+            (7000, 8),
+            (8000, 9)
+        ],
+        rows,
+        "the holder's own file delivers 4 and 5 and the adopted one 6..=9, each above its own \
+         creator's cursor"
+    );
+
+    let report = scan_piece_watermarks(&engine, holder, first).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 5,
+            },
+        ],
+        report,
+        "the same expression reports two creators apart, each in its own clock"
+    );
+
+    let second = round(
+        watermark_of(&report, holder),
+        watermark_of(&report, creator),
+    );
+    let rows = scan_row_sequences(&engine, holder, second.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round started from both reported creators has nothing to replay, got {rows:?}"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 5,
+            },
+        ],
+        scan_piece_watermarks(&engine, holder, second).await,
+        "the round that read nothing new states each creator's boundary under the piece it named"
+    );
+}
+
+/// The same region read before and after a repartition: before, one domain holds the rows of both
+/// halves and one piece bounds them; after, the region keeps its half and the half it gave up is
+/// adopted by the region that now owns it. The two after rounds deliver exactly the rows the
+/// before round delivered — none lost, none duplicated — and the given-up half states its SeqH in
+/// the clock of the region that allocated it, under the piece its new holder asked for.
+#[tokio::test]
+async fn test_piece_scan_reports_the_same_rows_before_and_after_a_repartition() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_repartition").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 0);
+    let other = RegionId::new(1, 1);
+    let whole_domain = piece("0", "9");
+    let whole = piece_identity("0", "9");
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    // Rows numbered 1..=5 of `[0, 5)` and 6..=9 of `[5, 9)`, flushed as two files.
+    let schema = create_region_in_domain(&engine, source, &whole_domain).await;
+    test_util::put_rows(
+        &engine,
+        source,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, source, None).await;
+    let kept_file = only_file(&engine, source);
+    test_util::put_rows(
+        &engine,
+        source,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("6", 5, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, source, None).await;
+    let mut moved = files_of(&engine, source)
+        .into_iter()
+        .filter(|file| file.file_id != kept_file.file_id)
+        .collect::<Vec<_>>();
+    assert_eq!(1, moved.len(), "the second flush wrote one file");
+    let moved = moved.pop().unwrap();
+
+    // Before the repartition the whole domain is one piece, and the rows above 3 of both files
+    // are delivered together.
+    let before = piece_scan(source, vec![piece_shard(Some(whole.clone()), 3)], 0, 9);
+    let before_rows = scan_row_sequences(&engine, source, before.clone()).await;
+    assert_eq!(
+        vec![
+            (3000, 4),
+            (4000, 5),
+            (5000, 6),
+            (6000, 7),
+            (7000, 8),
+            (8000, 9)
+        ],
+        before_rows,
+        "the one domain delivers the rows of both halves above its single cursor"
+    );
+    let report = scan_piece_watermarks(&engine, source, before).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: source.as_u64(),
+            creator: source.as_u64(),
+            partition_expr: Some(whole.clone()),
+            seq_h: 9,
+        }],
+        report,
+        "the one domain reports the boundary the source committed"
+    );
+
+    let next = piece_scan(
+        source,
+        vec![piece_shard(Some(whole), watermark_of(&report, source))],
+        0,
+        9,
+    );
+    let rows = scan_row_sequences(&engine, source, next.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "the round started from the reported watermark of the one domain replays nothing, got \
+         {rows:?}"
+    );
+
+    // The repartition: the source keeps its half, narrows its domain to it, and the other half's
+    // file is adopted by the region that now owns it.
+    detach_file(&engine, source, moved.clone());
+    set_domain(&engine, source, &piece("0", "5"));
+    create_region_in_domain(&engine, other, &piece("5", "9")).await;
+    adopt_file(&engine, other, moved);
+
+    // After the repartition the source reads its own half alone.
+    let kept = piece_scan(source, vec![piece_shard(Some(left.clone()), 3)], 0, 9);
+    let kept_rows = scan_row_sequences(&engine, source, kept.clone()).await;
+    assert_eq!(
+        vec![(3000, 4), (4000, 5)],
+        kept_rows,
+        "the source delivers the rows of the half it kept, above the same cursor"
+    );
+    let report = scan_piece_watermarks(&engine, source, kept).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: source.as_u64(),
+            creator: source.as_u64(),
+            partition_expr: Some(left.clone()),
+            seq_h: 9,
+        }],
+        report,
+        "the half the source kept reports the boundary the source committed, which narrowing its \
+         domain did not change"
+    );
+    let next = piece_scan(
+        source,
+        vec![piece_shard(
+            Some(left.clone()),
+            watermark_of(&report, source),
+        )],
+        0,
+        9,
+    );
+    let rows = scan_row_sequences(&engine, source, next.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "the round started from the watermark of the kept half replays nothing, got {rows:?}"
+    );
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: source.as_u64(),
+            creator: source.as_u64(),
+            partition_expr: Some(left),
+            seq_h: 9,
+        }],
+        scan_piece_watermarks(&engine, source, next).await,
+        "the narrowed domain states its terminal under its new expression"
+    );
+
+    // The region that owns the other half reads the adopted file in the clock of its creator.
+    let given_up = piece_scan(source, vec![piece_shard(Some(right.clone()), 3)], 0, 0);
+    let given_up_rows = scan_row_sequences(&engine, other, given_up.clone()).await;
+    assert_eq!(
+        vec![(5000, 6), (6000, 7), (7000, 8), (8000, 9)],
+        given_up_rows,
+        "the other half delivers the rows its creator numbered above the same cursor"
+    );
+    let report = scan_piece_watermarks(&engine, other, given_up).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: other.as_u64(),
+                creator: source.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: other.as_u64(),
+                creator: other.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 0,
+            },
+        ],
+        report,
+        "the adopted half reports its rows in the clock of the region that allocated them, and \
+         the new holder states the terminal of its own empty domain"
+    );
+    let next = piece_scan(
+        source,
+        vec![piece_shard(
+            Some(right.clone()),
+            watermark_of(&report, source),
+        )],
+        0,
+        0,
+    );
+    let rows = scan_row_sequences(&engine, other, next.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "the round started from the reported watermark of the adopted half replays nothing, got \
+         {rows:?}"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: other.as_u64(),
+                creator: source.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: other.as_u64(),
+                creator: other.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 0,
+            },
+        ],
+        scan_piece_watermarks(&engine, other, next).await,
+        "the round that read nothing new states the boundary the adopted file still ends at, and \
+         the terminal of the new holder's own empty domain"
+    );
+
+    assert_eq!(
+        before_rows,
+        [kept_rows, given_up_rows].concat(),
+        "the repartition moved the rows between the holders without losing or duplicating one"
+    );
+}
+
+/// A round that states only the holder's own cursor says nothing about the numbers the holder's
+/// file's creator allocated, so it cannot split that file into consumed and live rows: it fails
+/// closed instead of delivering every row of it again.
+#[tokio::test]
+async fn test_split_round_refuses_a_missing_creator_cursor() {
+    let mut env = TestEnv::with_prefix("test_split_round_missing_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let creator = RegionId::new(1, 0);
+    let holder = RegionId::new(1, 1);
+
+    let schema = create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    let file = only_file(&engine, creator);
+
+    create_region_in_domain(&engine, holder, &piece("0", "9")).await;
+    adopt_file(&engine, holder, file);
+
+    let err = scan_error(
+        &engine,
+        holder,
+        piece_scan(
+            holder,
+            vec![piece_shard(Some(piece_identity("0", "9")), 0)],
+            0,
+            0,
+        ),
+    )
+    .await;
+    let Error::SequenceRangeUnsupported {
+        region_id, reason, ..
+    } = &err
+    else {
+        panic!("an adopted file without a cursor of its creator must fail the read, got {err}");
+    };
+    assert_eq!(holder, *region_id);
+    assert!(
+        reason.contains("has no cursor of its creator region"),
+        "the read refuses the adopted file for its missing creator cursor, not for its proof: \
+         {reason}"
+    );
+}
+
+/// The sequence `region` itself has committed: the `H` a round bounds its own domain with.
+fn committed_sequence(engine: &MitoEngine, region: RegionId) -> u64 {
+    engine.get_region(region).unwrap().find_committed_sequence()
+}
+
+/// The greatest sequence `report` states for the numbers `creator` allocated.
+fn watermark_of(report: &[PieceWatermark], creator: RegionId) -> u64 {
+    report
+        .iter()
+        .find(|watermark| watermark.creator == creator.as_u64())
+        .unwrap_or_else(|| panic!("the report states no watermark of {creator}"))
+        .seq_h
+}
+
+/// The greatest sequence `report` states for the numbers `creator` allocated under the piece
+/// `partition_expr`.
+fn watermark_of_piece(report: &[PieceWatermark], creator: RegionId, partition_expr: &str) -> u64 {
+    report
+        .iter()
+        .find(|watermark| {
+            watermark.creator == creator.as_u64()
+                && watermark.partition_expr.as_deref() == Some(partition_expr)
+        })
+        .unwrap_or_else(|| {
+            panic!("the report states no watermark of {creator} under {partition_expr}")
+        })
+        .seq_h
+}
+
+/// Adopts `file` of another region into `region`'s version, the way a repartition move leaves it:
+/// the bytes stay where their creator wrote them and the holder references them.
+fn adopt_file(engine: &MitoEngine, region: RegionId, file: FileMeta) {
+    let region_handle = engine.get_region(region).unwrap();
+    let version = region_handle.version_control.current().version;
+    let version = VersionBuilder::from_version(version)
+        .add_files(Arc::new(NoopFilePurger), std::iter::once(file))
+        .build();
+    region_handle
+        .version_control
+        .overwrite_current(Arc::new(version));
+}
+
+/// Leaves `region` holding every file it held except `moved`: the bytes stay where their creator
+/// wrote them and the region no longer references them, without the physical deletion a version
+/// that drops a file would schedule.
+fn detach_file(engine: &MitoEngine, region: RegionId, moved: FileMeta) {
+    let region_handle = engine.get_region(region).unwrap();
+    let version = region_handle.version_control.current().version;
+    let kept = files_of(engine, region)
+        .into_iter()
+        .filter(|file| file.file_id != moved.file_id);
+    let version = VersionBuilder::from_version(version)
+        .clear_files()
+        .add_files(Arc::new(NoopFilePurger), kept)
+        .build();
+    region_handle
+        .version_control
+        .overwrite_current(Arc::new(version));
+}
+
+/// Rewrites the domain `region` holds, the way a repartition narrows a region to its half.
+fn set_domain(engine: &MitoEngine, region: RegionId, domain: &PartitionExpr) {
+    let region_handle = engine.get_region(region).unwrap();
+    let version = region_handle.version_control.current().version;
+    let mut metadata = (*version.metadata).clone();
+    metadata.partition_expr = Some(domain.as_json_str().unwrap());
+    let version = VersionBuilder::from_version(version)
+        .metadata(Arc::new(metadata))
+        .build();
+    region_handle
+        .version_control
+        .overwrite_current(Arc::new(version));
 }
 
 /// Rewrites the metadata of every file of `region`, leaving the bytes the reader decodes those of
@@ -572,7 +1971,563 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> FileMeta {
         .iter()
         .flat_map(|level| level.files())
         .map(|file| file.meta_ref().clone())
-        .collect::<Vec<_>>();
-    assert_eq!(1, files.len(), "the flush wrote exactly one file");
-    files.into_iter().next().unwrap()
+        .collect()
+}
+
+/// A fenced piece that asks for rows above the read's own snapshot cannot be signed by this
+/// holder: capping it at the snapshot would state a shorter range as read to its end.
+#[tokio::test]
+async fn test_fenced_piece_scan_refuses_an_own_piece_above_the_snapshot() {
+    let mut env = TestEnv::with_prefix("test_fenced_own_piece_above_snapshot").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 10, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // The read's own snapshot is 6, while the piece was fenced up to 7.
+    let err = scan_error(
+        &engine,
+        region,
+        fenced_piece_scan([(region, vec![whole_domain_shard(4).with_until(7)])], 0, 6),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a piece above the snapshot must fail the read: {err}"
+    );
+    assert!(
+        err.to_string().contains("asks for rows up to 7"),
+        "the refusal names the range it could not sign: {err}"
+    );
+}
+
+/// A fenced read states its own numbering among its pieces, and every piece states an upper
+/// bound; a request that leaves either out has no piece to read its own rows against.
+#[tokio::test]
+async fn test_fenced_piece_scan_requires_its_own_piece_and_upper_bounds() {
+    let mut env = TestEnv::with_prefix("test_fenced_own_piece_required").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 3, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let err = scan_error(
+        &engine,
+        region,
+        fenced_piece_scan(
+            [(creator, vec![whole_domain_shard(0).with_until(2)])],
+            0,
+            10,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a fenced read without its own piece must be refused: {err}"
+    );
+    assert!(err.to_string().contains("own numbering"), "{err}");
+
+    let err = scan_error(
+        &engine,
+        region,
+        fenced_piece_scan([(region, vec![whole_domain_shard(0)])], 0, 10),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a fenced piece without an upper bound must be refused: {err}"
+    );
+    assert!(err.to_string().contains("no upper bound"), "{err}");
+}
+
+/// A memtable holds rows of several pieces under one floor, so a fenced read decides every row
+/// against the piece its expression selects before it delivers it: a row of the piece fenced to
+/// `(4, 5]` that sits at 6 is not delivered because another piece's range reaches it. Both fences
+/// are still read to their end, and both say so.
+#[tokio::test]
+async fn test_fenced_piece_scan_filters_own_memtable_rows_by_their_piece() {
+    let mut env = TestEnv::with_prefix("test_fenced_memtable_pieces").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
+    let mut rows = test_util::build_rows_for_key("1", 0, 7, 0);
+    rows.extend(test_util::build_rows_for_key("6", 7, 10, 0));
+    test_util::put_rows(&engine, region, Rows { schema, rows }).await;
+
+    let request = fenced_piece_scan(
+        [(
+            region,
+            vec![
+                piece_shard(Some(left.clone()), 4).with_until(5),
+                piece_shard(Some(right.clone()), 4).with_until(7),
+            ],
+        )],
+        0,
+        10,
+    );
+    let rows = scan_row_sequences(&engine, region, request.clone()).await;
+    assert_eq!(
+        vec![(4000, 5)],
+        rows,
+        "only the row of the piece fenced to (4, 5] is owed: the rows 6 and 7 of the same \
+         expression sit above its bound, and the rows of the other piece above theirs"
+    );
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 5,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 7,
+            },
+        ],
+        scan_piece_watermarks(&engine, region, request).await,
+        "both fenced pieces state the fence they were read to, whether or not a row of them was \
+         owed"
+    );
+}
+
+/// A fenced read is planned over the domains its pieces name, so a row of this region's own
+/// numbering that no fenced piece selects cannot exist: the row of a series outside every piece
+/// is a piece selection that leaves the region's domain uncovered, refused before it opens.
+#[tokio::test]
+async fn test_fenced_piece_scan_refuses_a_hole_in_its_domain() {
+    let mut env = TestEnv::with_prefix("test_fenced_unattributed_row").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    let mut rows = test_util::build_rows_for_key("1", 0, 3, 0);
+    rows.extend(test_util::build_rows_for_key("6", 3, 4, 0));
+    test_util::put_rows(&engine, region, Rows { schema, rows }).await;
+
+    let err = scan_open_error(
+        &engine,
+        region,
+        fenced_piece_scan(
+            [(region, vec![piece_shard(Some(left), 0).with_until(4)])],
+            0,
+            4,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a fenced read whose pieces leave its domain uncovered must be refused: {err}"
+    );
+    assert!(
+        err.to_string().contains("do not cover"),
+        "the refusal names the uncovered domain: {err}"
+    );
+}
+
+/// The same refusal after a flush, and the same reason: the request is refused as a request, so
+/// neither the memtable it would have read nor the file that replaced it can deliver a row no
+/// piece selects.
+#[tokio::test]
+async fn test_fenced_piece_scan_refuses_a_hole_in_its_domain_once_flushed() {
+    let mut env = TestEnv::with_prefix("test_fenced_unattributed_row_flushed").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    let mut rows = test_util::build_rows_for_key("1", 0, 3, 0);
+    rows.extend(test_util::build_rows_for_key("6", 3, 4, 0));
+    test_util::put_rows(&engine, region, Rows { schema, rows }).await;
+
+    let request = fenced_piece_scan(
+        [(region, vec![piece_shard(Some(left), 0).with_until(4)])],
+        0,
+        4,
+    );
+    let err = scan_open_error(&engine, region, request.clone()).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "the request over the memtable is refused: {err}"
+    );
+    let memtable_reason = err.to_string();
+    assert!(memtable_reason.contains("do not cover"), "{err}");
+
+    test_util::flush_region(&engine, region, None).await;
+
+    let err = scan_open_error(&engine, region, request).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "the same request over the file is refused: {err}"
+    );
+    assert_eq!(
+        memtable_reason,
+        err.to_string(),
+        "the two sides of the flush refuse for one reason, not each in their own way"
+    );
+}
+
+/// A fenced piece that owes no row still states the bound it was read to, not the snapshot above
+/// that bound: a consumer filing the report as its next cursor would otherwise state a range
+/// above the fence it asked for.
+///
+/// The fence has to be one the region can prove it reached: the rows it names exist, and the
+/// piece owes none of them because they are below its own floor.
+#[tokio::test]
+async fn test_fenced_piece_scan_reports_an_empty_own_piece_at_its_fence() {
+    let mut env = TestEnv::with_prefix("test_fenced_empty_own_piece").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 1..=6, all below the piece's own floor.
+            rows: test_util::build_rows_for_key("1", 0, 6, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // The piece is fenced to `(5, 5]` and owes nothing, while the read's snapshot is 10.
+    let request = fenced_piece_scan([(region, vec![whole_domain_shard(5).with_until(5)])], 0, 10);
+    let rows = scan_row_sequences(&engine, region, request.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a piece fenced to (5, 5] owes no row, got {rows:?}"
+    );
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 5,
+        }],
+        scan_piece_watermarks(&engine, region, request).await,
+        "an empty fenced piece states the fence it was read to, not the snapshot above it"
+    );
+}
+
+/// A fence names rows the region allocated, so a fenced read whose bound sits above the region's
+/// committed sequence states a range the region has not written yet. Reporting the piece as read
+/// to that bound would file a cursor ahead of the region, and the rows committed into it later
+/// would be skipped. The request is refused instead of signing it.
+#[tokio::test]
+async fn test_fenced_piece_scan_refuses_a_fence_above_the_committed_sequence() {
+    let mut env = TestEnv::with_prefix("test_fenced_fence_above_committed").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // The region commits the numbers 1..=3.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 3, 0),
+        },
+    )
+    .await;
+
+    let err = scan_open_error(
+        &engine,
+        region,
+        fenced_piece_scan([(region, vec![whole_domain_shard(3).with_until(8)])], 0, 10),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a fence above the committed sequence must be refused: {err}"
+    );
+    assert!(
+        err.to_string().contains("committed sequence"),
+        "the refusal names the sequence the region reached: {err}"
+    );
+}
+
+/// Two fences of one region that end at different sequences are two pieces with two bounds: each
+/// states its own, which is what the round completed it at, and neither is folded into one figure
+/// for the domain that would sign one of them above the range it was fenced to.
+#[tokio::test]
+async fn test_fenced_piece_scan_states_each_fence_of_uneven_fences() {
+    let mut env = TestEnv::with_prefix("test_fenced_uneven_fences").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
+    // Seven rows of the right piece, numbered 1..=7: both fences owe none of them.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("6", 0, 7, 0),
+        },
+    )
+    .await;
+
+    let request = fenced_piece_scan(
+        [(
+            region,
+            vec![
+                piece_shard(Some(left), 3).with_until(5),
+                piece_shard(Some(right), 7).with_until(7),
+            ],
+        )],
+        0,
+        10,
+    );
+    let rows = scan_row_sequences(&engine, region, request.clone()).await;
+    assert!(rows.is_empty(), "no fence reaches a row, got {rows:?}");
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(piece_identity("0", "5")),
+                seq_h: 5,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(piece_identity("5", "9")),
+                seq_h: 7,
+            },
+        ],
+        scan_piece_watermarks(&engine, region, request).await,
+        "each fenced piece states the fence it was read to, even though neither owes a row"
+    );
+}
+
+/// A piece of this region's own numbering that would end below the cursor it starts at asks for a
+/// range that owes no row: the request is refused as inverted rather than read as an empty piece,
+/// even when the round's own upper bound is the figure that puts it there.
+#[tokio::test]
+async fn test_piece_scan_refuses_an_own_bound_below_its_cursor() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_own_bound_below_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 3, 0),
+        },
+    )
+    .await;
+
+    // Consumed up to 3, read up to 0: the piece would end where it starts *and* behind it.
+    let err = scan_open_error(
+        &engine,
+        region,
+        piece_scan(region, vec![whole_domain_shard(3)], 3, 0),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a piece that ends below its own cursor must be refused: {err}"
+    );
+    assert!(
+        err.to_string().contains("below its own cursor"),
+        "the refusal names the reversed range: {err}"
+    );
+}
+
+/// A full round names the pieces it dispatches and reads every row its filters select, including
+/// the rows below a piece's cursor: the report states each piece at the boundary the round was
+/// given, capped by the snapshot, which is what the read completed them at.
+#[tokio::test]
+async fn test_full_round_reads_rows_below_a_piece_cursor() {
+    let mut env = TestEnv::with_prefix("test_full_round_below_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
+    put_two_pieces(&engine, region, &schema).await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // The rows numbered 1..=6, every one of them at or below the cursor of its own piece.
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        creator_cursor_shards: Some(Arc::new(grouped([(
+            region,
+            vec![
+                piece_shard(Some(left.clone()), 5).with_until(9),
+                piece_shard(Some(right.clone()), 6).with_until(9),
+            ],
+        )]))),
+        ..Default::default()
+    };
+    let rows = scan_row_sequences(&engine, region, request.clone()).await;
+    assert_eq!(
+        vec![
+            (0, 1),
+            (1000, 2),
+            (2000, 3),
+            (3000, 4),
+            (4000, 5),
+            (5000, 6)
+        ],
+        rows,
+        "a full round reads every row its filters select, whatever its pieces consumed"
+    );
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 6,
+            },
+        ],
+        scan_piece_watermarks(&engine, region, request).await,
+        "both pieces state the bound the round dispatched them at, capped by the snapshot it was \
+         given, whether or not a row below it was returned"
+    );
+}
+
+/// A shard states the region that allocated the numbers it bounds, and the map groups shards by
+/// that region: a map that says both differently bounds no row, so it is refused as a request.
+#[tokio::test]
+async fn test_piece_scan_refuses_a_shard_of_another_creator_than_its_group() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_creator_mismatch").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+
+    let mut request = piece_scan(region, vec![whole_domain_shard(0)], 0, 10);
+    request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([(
+        region.as_u64(),
+        vec![CursorShard::whole_domain(other.as_u64(), 0)],
+    )])));
+    let err = scan_open_error(&engine, region, request).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a shard filed under a region it does not state must be refused: {err}"
+    );
+    assert!(
+        err.to_string().contains("states region"),
+        "the refusal names the disagreement: {err}"
+    );
+}
+
+/// An entry that holds no piece states no piece, whatever the other groups hold: a fenced read of
+/// a region with no piece of its own numbering has no piece to read its own rows against.
+#[tokio::test]
+async fn test_fenced_piece_scan_refuses_an_empty_own_group() {
+    let mut env = TestEnv::with_prefix("test_fenced_empty_own_group").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    let request = || {
+        let mut request = fenced_piece_scan(
+            [(creator, vec![whole_domain_shard(0).with_until(2)])],
+            0,
+            10,
+        );
+        request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
+            (region.as_u64(), Vec::new()),
+            (
+                creator.as_u64(),
+                vec![CursorShard::whole_domain(creator.as_u64(), 0).with_until(2)],
+            ),
+        ])));
+        request
+    };
+
+    // An empty region: no source at all.
+    let err = scan_open_error(&engine, region, request()).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "a fenced read whose own entry holds no piece is refused: {err}"
+    );
+    assert!(err.to_string().contains("own numbering"), "{err}");
+
+    // The same request over a memtable.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    let err = scan_open_error(&engine, region, request()).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "the memtable side refuses it the same way: {err}"
+    );
+    assert!(err.to_string().contains("own numbering"), "{err}");
+
+    // And after the memtable was flushed into a file.
+    test_util::flush_region(&engine, region, None).await;
+    let err = scan_open_error(&engine, region, request()).await;
+    assert!(
+        matches!(err, Error::InvalidRequest { .. }),
+        "the file side refuses it the same way: {err}"
+    );
+    assert!(err.to_string().contains("own numbering"), "{err}");
 }
