@@ -2435,6 +2435,112 @@ async fn test_full_round_reads_rows_below_a_piece_cursor() {
     );
 }
 
+/// A round names every piece of a creator that retired here, and states every one of them: a piece
+/// whose file proves less than the cursor the caller gave is restated at that cursor rather than
+/// left out, and a piece whose file proves more is stated at what it proves. The report is the
+/// whole map a consumer rebuilds, so a piece left out of it is a piece the rebuild drops.
+#[tokio::test]
+async fn test_full_round_restates_each_piece_of_a_retired_creator() {
+    let mut env = TestEnv::with_prefix("test_full_round_retired_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let domain = piece("0", "10");
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "10");
+
+    // Six rows the creator wrote under its whole domain before it left for the holder.
+    let schema = create_region_in_domain(&engine, creator, &domain).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 6, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+
+    create_region_in_domain(&engine, holder, &domain).await;
+    adopt_file(&engine, holder, only_file(&engine, creator));
+
+    let round = |seq: u64| {
+        piece_scan_creators(
+            [(
+                creator,
+                vec![
+                    piece_shard(Some(left.clone()), seq),
+                    piece_shard(Some(right.clone()), seq),
+                ],
+            )],
+            0,
+            0,
+        )
+    };
+    let pieces_of = |report: &[PieceWatermark]| -> Vec<PieceWatermark> {
+        report
+            .iter()
+            .filter(|watermark| watermark.creator == creator.as_u64())
+            .cloned()
+            .collect()
+    };
+
+    // Both pieces were consumed up to 10, while the file they come from states 6.
+    let request = round(10);
+    let rows = scan_row_sequences(&engine, holder, request.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "the round reads no row above either cursor, got {rows:?}"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left.clone()),
+                seq_h: 10,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right.clone()),
+                seq_h: 10,
+            },
+        ],
+        pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
+        "a bound below the cursor of its piece advances nothing and still states the piece at the \
+         cursor the caller gave"
+    );
+
+    // Both pieces were consumed up to 3, below what the file states.
+    let request = round(3);
+    let rows = scan_row_sequences(&engine, holder, request.clone()).await;
+    assert_eq!(
+        vec![(3000, 4), (4000, 5), (5000, 6)],
+        rows,
+        "a full round reads every row above a piece's cursor, whatever the cursor is"
+    );
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 6,
+            },
+        ],
+        pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
+        "a bound above the cursor of its piece advances it to what the file proves"
+    );
+}
+
 /// A shard states the region that allocated the numbers it bounds, and the map groups shards by
 /// that region: a map that says both differently bounds no row, so it is refused as a request.
 #[tokio::test]

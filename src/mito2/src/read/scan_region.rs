@@ -2671,9 +2671,11 @@ impl ScanInput {
     ///   that creator here state in the statistics of their `__sequence` column, which is the
     ///   boundary the holder covered of that creator's domain. A creator that left no such file
     ///   here, a file this read never opened, and a file whose statistics state no number all
-    ///   prove no boundary and are left unstated;
+    ///   prove no boundary above the piece's own cursor;
     /// * a piece whose proven boundary sits below its own cursor proves nothing above what the
-    ///   caller has consumed already, and is left unstated;
+    ///   caller has consumed already, so it does not advance it: the piece is restated at the
+    ///   cursor the caller gave, because a consumer that rebuilds its map from the report drops
+    ///   every piece the report leaves out;
     /// * a holder whose own numbering the request names no piece of read its whole domain, which
     ///   it states under its own partition expression.
     pub(crate) fn state_read_pieces(&self) -> Result<()> {
@@ -2702,9 +2704,10 @@ impl ScanInput {
                         self.creator_covered_bound(*creator, expr.as_ref())
                     }
                 };
-                let Some(bound) = bound.filter(|bound| *bound >= piece.seq) else {
-                    continue;
-                };
+                // A piece the request names is always stated, and never below the cursor it was
+                // given: the report is the whole map, so a piece left out of it is a piece
+                // dropped from the consumer's rebuild.
+                let bound = bound.map_or(piece.seq, |bound| bound.max(piece.seq));
                 self.piece_watermarks
                     .state(*creator, piece.partition_expr.as_deref(), bound);
             }
