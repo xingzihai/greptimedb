@@ -56,6 +56,12 @@ pub const FLOW_MAX_MEMORY_BYTES: &str = "flow.max_memory_bytes";
 /// Id of the Flow that issued the query, used to tie memory-pool logs (and
 /// therefore exhaustion errors) to the Flow that caused them.
 pub const FLOW_ID: &str = "flow.flow_id";
+/// Names, per holder region, the pieces of [`FLOW_INCREMENTAL_AFTER_SEQS`] that holder must
+/// read. A request that states it is a piece-fenced read: every source region it scans must be
+/// listed, each listed piece must be one the cursor payload states, and every piece the payload
+/// states must be planned for at least one holder. The bounds themselves are not repeated here;
+/// the payload is the only source of them.
+pub const FLOW_PIECE_HOLDERS: &str = "flow.piece_holders";
 /// Flow scheduler binding for the logical time of one scheduled attempt.
 /// Query planning, SQL/TQL parsing, range-select rewrite and DataFusion
 /// execution read this extension so `now()` is stable for the whole attempt.
@@ -66,6 +72,10 @@ pub const QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN: &str =
 
 pub const FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY: &str = "memtable_only";
 pub const FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE: &str = "sequence_range";
+/// The mode of a piece-fenced delta: [`FLOW_PIECE_HOLDERS`] selects what each holder reads, and
+/// every holder states only the pieces it was planned for. An executor that does not know this
+/// value rejects the request rather than reading it as an ordinary delta.
+pub const FLOW_INCREMENTAL_MODE_PIECE_FENCED: &str = "piece_fenced";
 
 /// Query spill mode controlling disk manager behavior.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +222,27 @@ impl Default for QueryOptions {
 pub enum FlowIncrementalMode {
     MemtableOnly,
     SequenceRange,
+    /// A piece-fenced delta: every source holder reads exactly the pieces it is planned for,
+    /// by physical row sequence, and states nothing it did not read.
+    ///
+    /// A build that does not know this mode rejects the request instead of reading it as an
+    /// ordinary delta, so a holder never runs a fence it does not enforce.
+    PieceFenced,
+}
+
+impl FlowIncrementalMode {
+    /// Whether this mode compares a row's physical sequence against its piece's cursor.
+    pub fn reads_row_sequence(self) -> bool {
+        matches!(self, Self::SequenceRange | Self::PieceFenced)
+    }
+}
+
+/// One piece a holder is planned to read: the region that allocated its rows and the expression
+/// it is held in, exactly as the cursor payload states them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PieceRef {
+    pub creator: u64,
+    pub partition_expr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -246,6 +277,22 @@ pub struct FlowQueryExtensions {
     pub return_region_seq: bool,
     /// Optional sink table id used to distinguish source scans from sink reads.
     pub sink_table_id: Option<TableId>,
+    /// Maps a holder region id -> the pieces of [`Self::incremental_after_shards`] it must
+    /// read. Set only for a piece-fenced read, where it is what proves a piece was read by every
+    /// holder it was planned for and not just by one that happened to see it.
+    pub piece_holders: Option<BTreeMap<u64, Vec<PieceRef>>>,
+}
+
+/// Whether a payload names at least one region, in either form of the cursor.
+///
+/// A payload that states cursors but names no region bounds no file: it either refuses the scan
+/// or reads every row again, so it is treated as stating no cursor at all.
+fn states_any_region(
+    seqs: Option<&HashMap<u64, u64>>,
+    shards: Option<&HashMap<u64, Vec<CursorShard>>>,
+) -> bool {
+    seqs.is_some_and(|cursors| !cursors.is_empty())
+        || shards.is_some_and(|pieces| !pieces.is_empty())
 }
 
 impl FlowQueryExtensions {
@@ -259,7 +306,8 @@ impl FlowQueryExtensions {
             || extensions.contains_key(FLOW_INCREMENTAL_MODE)
             || extensions.contains_key(FLOW_READ_ROW_SEQUENCE)
             || extensions.contains_key(FLOW_RETURN_REGION_SEQ)
-            || extensions.contains_key(FLOW_SINK_TABLE_ID);
+            || extensions.contains_key(FLOW_SINK_TABLE_ID)
+            || extensions.contains_key(FLOW_PIECE_HOLDERS);
 
         if !has_flow_context {
             return Ok(None);
@@ -273,6 +321,9 @@ impl FlowQueryExtensions {
                 }
                 v if v.eq_ignore_ascii_case(FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE) => {
                     Ok(FlowIncrementalMode::SequenceRange)
+                }
+                v if v.eq_ignore_ascii_case(FLOW_INCREMENTAL_MODE_PIECE_FENCED) => {
+                    Ok(FlowIncrementalMode::PieceFenced)
                 }
                 _ => Err(invalid_query_context_extension(format!(
                     "Invalid value for {}: {}",
@@ -315,14 +366,46 @@ impl FlowQueryExtensions {
             })
             .transpose()?;
 
+        let piece_holders = extensions
+            .get(FLOW_PIECE_HOLDERS)
+            .map(|value| parse_piece_holders(value.as_str()))
+            .transpose()?;
+
+        if incremental_mode == Some(FlowIncrementalMode::PieceFenced) {
+            if !read_row_sequence {
+                return Err(invalid_query_context_extension(format!(
+                    "{}={} requires {}=true: a fenced piece is decided by the row's physical sequence.",
+                    FLOW_INCREMENTAL_MODE,
+                    FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+                    FLOW_READ_ROW_SEQUENCE
+                )));
+            }
+            if piece_holders.is_none() {
+                return Err(invalid_query_context_extension(format!(
+                    "{}={} requires {}: without it no holder knows which pieces it must read.",
+                    FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_PIECE_FENCED, FLOW_PIECE_HOLDERS
+                )));
+            }
+        }
+        if piece_holders.is_some() && incremental_mode != Some(FlowIncrementalMode::PieceFenced) {
+            return Err(invalid_query_context_extension(format!(
+                "{} is only read with {}={}.",
+                FLOW_PIECE_HOLDERS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_PIECE_FENCED
+            )));
+        }
+
         if matches!(
             incremental_mode,
-            Some(FlowIncrementalMode::MemtableOnly | FlowIncrementalMode::SequenceRange)
+            Some(
+                FlowIncrementalMode::MemtableOnly
+                    | FlowIncrementalMode::SequenceRange
+                    | FlowIncrementalMode::PieceFenced
+            )
         ) {
-            let mode = if incremental_mode == Some(FlowIncrementalMode::MemtableOnly) {
-                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY
-            } else {
-                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
+            let mode = match incremental_mode {
+                Some(FlowIncrementalMode::MemtableOnly) => FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
+                Some(FlowIncrementalMode::PieceFenced) => FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+                _ => FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
             };
             if incremental_after_seqs.is_none() && incremental_after_shards.is_none() {
                 return Err(invalid_query_context_extension(format!(
@@ -330,18 +413,25 @@ impl FlowQueryExtensions {
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
                 )));
             }
-            let states_a_cursor = incremental_after_seqs
-                .as_ref()
-                .is_some_and(|cursors| !cursors.is_empty())
-                || incremental_after_shards
-                    .as_ref()
-                    .is_some_and(|pieces| !pieces.is_empty());
+            let states_a_cursor = states_any_region(
+                incremental_after_seqs.as_ref(),
+                incremental_after_shards.as_ref(),
+            );
             if !states_a_cursor {
                 return Err(invalid_query_context_extension(format!(
                     "{} must not be empty when {}={}.",
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
                 )));
             }
+        }
+
+        if let Some(holders) = &piece_holders {
+            validate_piece_holders(
+                holders,
+                incremental_after_shards.as_ref(),
+                incremental_mode,
+                read_row_sequence,
+            )?;
         }
 
         Ok(Some(Self {
@@ -351,6 +441,7 @@ impl FlowQueryExtensions {
             read_row_sequence,
             return_region_seq,
             sink_table_id,
+            piece_holders,
         }))
     }
 
@@ -438,12 +529,16 @@ impl FlowQueryExtensions {
 
         if matches!(
             self.incremental_mode,
-            Some(FlowIncrementalMode::MemtableOnly | FlowIncrementalMode::SequenceRange)
+            Some(
+                FlowIncrementalMode::MemtableOnly
+                    | FlowIncrementalMode::SequenceRange
+                    | FlowIncrementalMode::PieceFenced
+            )
         ) {
-            let mode = if self.incremental_mode == Some(FlowIncrementalMode::MemtableOnly) {
-                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY
-            } else {
-                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
+            let mode = match self.incremental_mode {
+                Some(FlowIncrementalMode::MemtableOnly) => FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
+                Some(FlowIncrementalMode::PieceFenced) => FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+                _ => FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
             };
             if !self.states_cursors() {
                 return Err(invalid_query_context_extension(format!(
@@ -452,7 +547,21 @@ impl FlowQueryExtensions {
                 )));
             }
 
-            if !self.states_cursor_for(source_region_id.as_u64()) {
+            let physical_read = self.read_row_sequence
+                && self
+                    .incremental_mode
+                    .is_some_and(FlowIncrementalMode::reads_row_sequence);
+            if !states_any_region(
+                self.incremental_after_seqs.as_ref(),
+                self.incremental_after_shards.as_ref(),
+            ) {
+                return Err(invalid_query_context_extension(format!(
+                    "{} must not be empty when {}={}.",
+                    FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
+                )));
+            }
+
+            if !physical_read && !self.states_cursor_for(source_region_id.as_u64()) {
                 return Err(invalid_query_context_extension(format!(
                     "Missing region {} in {} when {}={}.",
                     source_region_id, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -2002,6 +2111,102 @@ mod flow_extension_tests {
 
         let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
         assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A scan of a region the payload never named, in the mode and with the opt-in a split child
+    /// sees: the child holds no cursor of its own, so the payload must not refuse the scan. Its
+    /// own files owe every row up to the snapshot and the rows it adopted are decided by the
+    /// cursor of their creator, which is the file's own metadata and not this payload.
+    #[test]
+    fn test_validate_for_scan_accepts_a_missing_region_under_a_physical_read() {
+        let scanned_region_id = RegionId::new(100, 2);
+        let sibling_region_id = RegionId::new(100, 1);
+        let exts = |read_row_sequence: &str| {
+            HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(r#"{{"{}":10}}"#, sibling_region_id.as_u64()),
+                ),
+                (
+                    FLOW_READ_ROW_SEQUENCE.to_string(),
+                    read_row_sequence.to_string(),
+                ),
+            ])
+        };
+
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts("true"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(None, parsed.region_cursor(scanned_region_id.as_u64()));
+        assert!(parsed.validate_for_scan(scanned_region_id).unwrap());
+
+        // Without the opt-in, the region's own cursor is the only bound of its rows, so a payload
+        // that does not state it is still refused.
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts("false"))
+            .unwrap()
+            .unwrap();
+        let err = parsed.validate_for_scan(scanned_region_id).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A memtable-only read bounds the scanned region by its own cursor alone and never reaches a
+    /// file, so the physical-read allowance does not reach it even when the opt-in is stated.
+    #[test]
+    fn test_validate_for_scan_refuses_a_missing_region_in_memtable_only_mode() {
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY.to_string(),
+            ),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                format!(r#"{{"{}":10}}"#, RegionId::new(100, 1).as_u64()),
+            ),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+        ]);
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts)
+            .unwrap()
+            .unwrap();
+
+        let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A payload that states cursors but names no region bounds no file at all: waiving the
+    /// scanned region's own cursor must not turn it into a read of everything.
+    #[test]
+    fn test_validate_for_scan_refuses_an_all_empty_cursor_map_under_a_physical_read() {
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+            ),
+            (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), "{}".to_string()),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+        ]);
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("must not be empty"),
+            "an all-empty payload is refused when it is parsed: {err}"
+        );
+
+        let hand_built = FlowQueryExtensions {
+            incremental_after_seqs: Some(HashMap::new()),
+            incremental_mode: Some(FlowIncrementalMode::SequenceRange),
+            read_row_sequence: true,
+            ..Default::default()
+        };
+        let err = hand_built
+            .validate_for_scan(RegionId::new(100, 1))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("must not be empty"),
+            "an all-empty map is refused before any file is read: {err}"
+        );
     }
 
     #[test]

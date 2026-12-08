@@ -39,8 +39,8 @@ use table::predicate::Predicate;
 
 use crate::cache::CacheStrategy;
 use crate::error::{
-    ComputeArrowSnafu, DecodeStatsSnafu, EvalPartitionFilterSnafu, NewRecordBatchSnafu,
-    RecordBatchSnafu, Result, StatsNotPresentSnafu, UnexpectedSnafu,
+    ComputeArrowSnafu, DecodeStatsSnafu, EvalPartitionFilterSnafu, InvalidRequestSnafu,
+    NewRecordBatchSnafu, RecordBatchSnafu, Result, StatsNotPresentSnafu, UnexpectedSnafu,
 };
 use crate::read::compat::FlatCompatBatch;
 use crate::read::last_row::FlatRowGroupLastRowCachedReader;
@@ -410,6 +410,14 @@ pub(crate) struct PartitionFilterContext {
     /// `None` makes the read fail on such a row instead of bounding it by the least advanced
     /// cursor, which would deliver the rows a more advanced piece has already consumed.
     pub(crate) fallback_range: Option<SequenceRange>,
+    /// Whether the scan these pieces belong to is fenced to them
+    /// ([`crate::read::scan_region::ScanInput::piece_fenced`]).
+    ///
+    /// A fenced read states every piece it is asked for and delivers only their rows, so a row no
+    /// piece expression selects has no piece to be credited to and fails the read, exactly as the
+    /// memtable side refuses the same row. [`Self::fallback_range`] states the range the
+    /// candidates agree on, not a piece that owes the row, so it cannot stand in for one.
+    pub(crate) piece_fenced: bool,
 }
 
 /// One piece cursor of a file, compiled for per-row evaluation.
@@ -773,7 +781,9 @@ impl RangeBase {
     ///
     /// A row no piece expression selects has no piece to attribute it to, so it takes
     /// [`PartitionFilterContext::fallback_range`], which exists only when every candidate
-    /// carries the same range. Otherwise the read fails rather than guessing.
+    /// carries the same range. Otherwise the read fails rather than guessing. A piece-fenced read
+    /// has no such row to bound: it fails it, whatever the candidates agree on
+    /// ([`PartitionFilterContext::piece_fenced`]).
     ///
     /// Only a row the read still delivers is attributed: `surviving` holds the rows the earlier
     /// filters of `precise_filter_flat` kept, and a row they excluded — another region's row in
@@ -820,41 +830,6 @@ impl RangeBase {
             None => None,
         };
 
-        let mut kept = BooleanBufferBuilder::new(num_rows);
-        for row in 0..num_rows {
-            if !surviving.value(row) {
-                kept.append(false);
-                continue;
-            }
-            // The pieces are disjoint, so at most one expression selects a row, and a whole-domain
-            // piece selects every row. If more than one selects it, a piece that still owes the
-            // row is enough: one piece's range never widens another's.
-            let mut attributed = false;
-            let mut keep = false;
-            for (index, mask) in selected.iter().enumerate() {
-                if mask.as_ref().is_none_or(|mask| mask.value(row)) {
-                    attributed = true;
-                    keep |= owed[index].value(row);
-                }
-            }
-            if !attributed {
-                keep = match &fallback {
-                    Some(fallback) => fallback.value(row),
-                    None => {
-                        // The reader states no fallback exactly while the candidates disagree,
-                        // which the refusal proves.
-                        let region_id = self.read_format.metadata().region_id;
-                        agreed_piece_rows_or_refuse(
-                            region_id,
-                            &format!("a file of region {region_id}"),
-                            slices,
-                            &format!("row {} of {} matches no candidate piece", row + 1, num_rows),
-                        )?;
-                        false
-                    }
-                };
-            }
-            kept.append(keep);
         // A row is kept while any piece that selects it still owes it: `attributed` holds the
         // rows some expression selects, `kept` the rows a selecting piece still owes. Pieces may
         // overlap and a whole-domain piece selects every row, so resolving a row to one piece, or
@@ -1234,6 +1209,7 @@ mod tests {
                     region_partition_physical_expr: Some(partition_expr.clone()),
                     creator_slices: Vec::new(),
                     fallback_range: None,
+                    piece_fenced: false,
                 }),
             };
             for (skip_fields, skip_tags, expected) in [
@@ -1332,6 +1308,7 @@ mod tests {
                 partition_schema: schema.clone(),
                 creator_slices: Vec::new(),
                 fallback_range: None,
+                piece_fenced: false,
             });
             let temporary = base
                 .project_record_batch_for_pruning_flat(&batch, &schema, &mut TagDecodeState::new())
@@ -1425,6 +1402,7 @@ mod tests {
                 partition_schema: partition_schema.clone(),
                 creator_slices: vec![piece("0", "3", 0), piece("3", "5", 1)],
                 fallback_range: None,
+                piece_fenced: false,
             });
             base
         };
@@ -1503,6 +1481,7 @@ mod tests {
             partition_schema,
             creator_slices: Vec::new(),
             fallback_range: None,
+            piece_fenced: false,
         });
 
         let filtered = base

@@ -147,12 +147,6 @@ async fn test_piece_scan_whole_domain_shard_bounds_the_file() {
     let rows = scan_row_sequences(
         &engine,
         region,
-        piece_scan(
-            region,
-            vec![CursorShard::whole_domain(1).with_until(3)],
-            0,
-            10,
-        ),
         piece_scan(region, vec![whole_domain_shard(1).with_until(3)], 0, 10),
     )
     .await;
@@ -179,12 +173,6 @@ async fn test_piece_scan_caps_own_upper_bound_by_the_snapshot() {
     let rows = scan_row_sequences(
         &engine,
         region,
-        piece_scan(
-            region,
-            vec![CursorShard::whole_domain(1).with_until(6)],
-            0,
-            4,
-        ),
         piece_scan(region, vec![whole_domain_shard(1).with_until(6)], 0, 4),
     )
     .await;

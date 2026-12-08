@@ -21,13 +21,9 @@ use common_recordbatch::adapter::PieceWatermark;
 use datafusion_expr::{col, lit};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, SetRegionOption};
-use store_api::storage::{CursorShard, RegionId, ScanRequest};
+use store_api::storage::{CreatorCursorShards, CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece_cursor, piece_identity, piece_scan, scan_error,
-    scan_row_sequences,
-    create_region, legacy_scan, piece_cursor, piece_scan, scan_error, scan_row_sequences,
-    withdraw_row_sequence_proof,
     collect_row_sequences, create_region, legacy_scan, piece_cursor, piece_identity, piece_scan,
     piece_shard, scan_error, scan_open_error, scan_piece_watermarks, scan_row_sequences,
     whole_domain_shard, withdraw_row_sequence_proof,
@@ -36,7 +32,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::file::RowSequenceProvenance;
 use crate::test_util;
 use crate::test_util::{CreateRequestBuilder, TestEnv};
@@ -168,6 +164,10 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> crate::sst::file::FileMet
 
 /// Adopts `source_file` into `target` the way a repartition publishes it: the bytes stay
 /// source-owned and the holder re-marks the handle at its own admission barrier.
+///
+/// The edit takes an internal import: the object is not visible to the target yet, and an
+/// internal caller vouches that the bytes are the source's flush output, so the proof the
+/// source stated travels with the file. An external edit would drop it.
 async fn adopt_file(
     engine: &MitoEngine,
     target: RegionId,
@@ -179,8 +179,8 @@ async fn adopt_file(
 /// [`adopt_file`] for the files one repartition publishes together, which is how one partition of
 /// the holder ends up reading files of more than one creator.
 ///
-/// The edit takes the copy-reference lane the production copy path uses: it keeps whatever proof
-/// the sources' flushes stated, while an external edit would drop it.
+/// The edit takes an internal import: it keeps whatever proof the sources' flushes stated, while
+/// an external edit would drop it.
 async fn adopt_files(
     engine: &MitoEngine,
     target: RegionId,
@@ -196,7 +196,7 @@ async fn adopt_files(
         })
         .collect::<Vec<_>>();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let request = RegionEditRequest::new(
+    let mut request = RegionEditRequest::new(
         target,
         RegionEdit {
             files_to_add: source_files,
@@ -204,8 +204,10 @@ async fn adopt_files(
         },
         false,
         tx,
-    )
-    .for_copy_region();
+    );
+    // An internal import keeps the proof a not-yet-visible object states; `new` alone marks
+    // the caller external, which is the lane that must prove nothing.
+    request.kind = RegionEditKind::Import { external: false };
     engine
         .inner
         .workers
@@ -836,133 +838,6 @@ async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
     );
 }
 
-/// A shared file holds the rows of several regions' value domains, and the region filter is what
-/// excludes the rows of the others. Those rows have no piece in this region's shard map, so
-/// attributing them would refuse a read whose own rows are all attributable.
-#[tokio::test]
-async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_region_filter_excluded_rows").await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let source = RegionId::new(1, 3);
-    let target = RegionId::new(1, 1);
-    // The same file adopted a second time: the region window decides which of its rows a read
-    // owns, so one region excludes the row of series 7 and the other one owns it.
-    let sibling = RegionId::new(1, 2);
-
-    let source_file = build_shared_source_file(&engine, source).await;
-    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
-    create_target_with_expr(&engine, sibling, piece_identity("0", "9")).await;
-    adopt_file(&engine, target, source_file.clone()).await;
-    adopt_file(&engine, sibling, source_file).await;
-
-    // Two pieces of the domain the file states, cursors 0 and 1: the row of series 1 (number 1)
-    // and the row of series 4 (number 2) are owed by both, while the row of series 7 falls outside
-    // the domain the file states, so no piece accounts for it.
-    let shards = || vec![piece_cursor("0", "6", 0), piece_cursor("0", "6", 1)];
-    let rows = scan_row_sequences(&engine, target, piece_scan(source, shards(), 0, 10)).await;
-    assert_eq!(
-        vec![(0, 1), (1000, 2)],
-        rows,
-        "the rows of the region's own domain are delivered, and the sibling's row is excluded \
-         before anything attributes it to a piece"
-    );
-
-    // The same file read through a region window that owns the row of series 7 as well: no piece
-    // selects it and the candidates disagree, so the read refuses instead of guessing a bound.
-    let err = scan_error(&engine, sibling, piece_scan(source, shards(), 0, 10)).await;
-    assert!(
-        matches!(err, Error::SequenceRangeUnsupported { .. }),
-        "a row inside the region window that no piece selects must fail the read: {err}"
-    );
-}
-
-/// A shard identity the parser reads back as no expression names no piece, so the file can only
-/// be bounded by the rows every candidate agrees on. The region filter is what keeps a shared
-/// file's other rows out, and it must survive that fallback: widening the read to them would
-/// deliver the rows of another region.
-#[tokio::test]
-async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expression() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_identity_without_expression").await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let source = RegionId::new(1, 2);
-    let target = RegionId::new(1, 1);
-
-    let source_file = build_shared_source_file(&engine, source).await;
-    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
-    adopt_file(&engine, target, source_file).await;
-
-    // A cursor of 0 owes every row of the target's domain.
-    let expected = vec![(0, 1), (1000, 2)];
-    let rows = scan_row_sequences(
-        &engine,
-        target,
-        piece_scan(source, vec![CursorShard::whole_domain(0)], 0, 10),
-    )
-    .await;
-    assert_eq!(
-        expected, rows,
-        "a whole-domain cursor keeps the region filter"
-    );
-
-    // The same cursor stating an empty identity, which parses back as no expression at all.
-    let rows = scan_row_sequences(
-        &engine,
-        target,
-        piece_scan(
-            source,
-            vec![CursorShard::new(Some(String::new()), 0)],
-            0,
-            10,
-        ),
-    )
-    .await;
-    assert_eq!(
-        expected, rows,
-        "an identity that states no expression must not widen the read to the sibling's rows"
-    );
-}
-
-/// A request that states a cursor-shard map holding no shard states no cursor at all, so the read
-/// cannot tell which rows it already consumed and must refuse instead of reading them unfiltered.
-#[tokio::test]
-async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_shard_map_without_shard").await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let region = RegionId::new(1, 1);
-
-    // Two rows that never reach a file: only the cursor decides which of them the read owes.
-    let schema = create_region(&engine, region, "primary_key").await;
-    test_util::put_rows(
-        &engine,
-        region,
-        Rows {
-            schema,
-            rows: test_util::build_rows_for_key("1", 0, 2, 0),
-        },
-    )
-    .await;
-
-    // One entry whose vector holds no shard.
-    let mut request = piece_scan(region, Vec::new(), 1, 20);
-    let err = scan_error(&engine, region, request.clone()).await;
-    assert!(
-        matches!(err, Error::SequenceRangeUnsupported { .. }),
-        "a shard map holding no shard states no cursor, so the read must refuse: {err}"
-    );
-    assert!(
-        err.to_string().contains("states no cursor shard"),
-        "the refusal must name the missing cursor shard: {err}"
-    );
-
-    // A map with no entry at all.
-    request.creator_cursor_shards = Some(Arc::new(BTreeMap::new()));
-    let err = scan_error(&engine, region, request).await;
-    assert!(
-        matches!(err, Error::SequenceRangeUnsupported { .. }),
-        "a map with no entry states no cursor either, so the read must refuse: {err}"
-    );
-}
-
 /// Creates a region that states the value domain `partition_expr` it holds, writes one row per
 /// `(series, timestamp index)` and flushes them, returning the file a repartition publishes.
 ///
@@ -1046,7 +921,7 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     assert_eq!(
         BTreeMap::from([(
             source.as_u64(),
-            vec![CursorShard::new(Some(domain.clone()), 0)]
+            vec![CursorShard::new(source.as_u64(), Some(domain.clone()), 0)]
         )]),
         *discovered,
         "the refusal states the layout the holder holds, under a sequence that states nothing"
@@ -1056,14 +931,17 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let err = scan_error(
         &engine,
         right,
-        piece_scan(right, vec![CursorShard::whole_domain(0)], 0, 10),
+        piece_scan(right, vec![whole_domain_shard(0)], 0, 10),
     )
     .await;
     let Error::PieceLayoutMismatch { discovered, .. } = err else {
         panic!("a holder the dispatch does not name must refuse the round: {err}");
     };
     assert_eq!(
-        BTreeMap::from([(source.as_u64(), vec![CursorShard::new(Some(domain), 0)])]),
+        BTreeMap::from([(
+            source.as_u64(),
+            vec![CursorShard::new(source.as_u64(), Some(domain), 0)]
+        )]),
         *discovered,
         "a holder states the creator it holds, not the creator the dispatch names"
     );
@@ -1133,11 +1011,19 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
         BTreeMap::from([
             (
                 first.as_u64(),
-                vec![CursorShard::new(Some(first_domain.clone()), 0)]
+                vec![CursorShard::new(
+                    first.as_u64(),
+                    Some(first_domain.clone()),
+                    0
+                )]
             ),
             (
                 second.as_u64(),
-                vec![CursorShard::new(Some(second_domain.clone()), 0)]
+                vec![CursorShard::new(
+                    second.as_u64(),
+                    Some(second_domain.clone()),
+                    0
+                )]
             ),
         ]),
         *discovered,
@@ -1184,7 +1070,7 @@ async fn test_piece_scan_refuses_the_regions_own_rows_without_a_cursor() {
         region,
         piece_scan(
             RegionId::new(1, 2),
-            vec![CursorShard::whole_domain(0)],
+            vec![whole_domain_shard(0)],
             0,
             20,
         ),
@@ -1218,7 +1104,7 @@ async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
     // Every piece of the creator is read out: `(3, 3]` owes no row of the file it holds.
     let request = piece_scan(
         source,
-        vec![CursorShard::whole_domain(3).with_until(3)],
+        vec![whole_domain_shard(3).with_until(3)],
         0,
         10,
     );
@@ -1226,6 +1112,9 @@ async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
     assert!(
         rows.is_empty(),
         "a creator whose pieces are read out delivers no row again"
+    );
+}
+
 /// An adopted file keeps the proof its bytes arrived with, so a holder holding a substituted file
 /// refuses the exact read: one partition reads files of two creators, and one bound covering
 /// either of them leaves no way to say which of its rows a cursor already consumed. The refusal

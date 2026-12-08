@@ -174,9 +174,13 @@ pub struct ScanRequest {
     /// it applies, and its output is just the rows. Every other reader, compaction included,
     /// leaves this `false`.
     ///
-    /// Such a read is a row-level form of an exact request, so it must also prove one and state
-    /// at least one cursor shard; an engine that cannot prove either **fails closed** with
-    /// `SequenceRangeUnsupported` instead of reading through the non-exact path.
+    /// Such a read is a row-level form of an exact request, so a read that also states one
+    /// ([`Self::exact_sequence_range`]) must prove it and state at least one cursor shard; an
+    /// engine that cannot prove either **fails closed** with `SequenceRangeUnsupported` instead of
+    /// reading through the non-exact path. A read that states no exact range — a full or bootstrap
+    /// round — reads every row its filters select: its shards then say which piece a delivered row
+    /// belongs to, they bound no row, and the rows of a file whose creator states no shard are read
+    /// from `0` like every other row of the round.
     pub read_row_sequence: bool,
     /// Per-creator-region cursor slices a physical-sequence read filters with
     /// ([`Self::read_row_sequence`]), keyed by the region that allocated the numbers.
@@ -196,8 +200,10 @@ pub struct ScanRequest {
     /// Empty or absent means no cursor of the file's creator domain is known, and an adopted
     /// file then **fails closed** with `SequenceRangeUnsupported`: comparing its numbers with a
     /// bound of another domain drops live rows, and reading it unfiltered delivers every
-    /// already consumed row again. Every reader but a physical-sequence incremental delta
-    /// leaves it `None`.
+    /// already consumed row again. A read that states no exact range is the exception: a full
+    /// round owes every row its filters select, so it reads such a file from `0` and reports the
+    /// creator whose rows it delivered. Every reader but a physical-sequence read leaves it
+    /// `None`.
     ///
     /// The shards of the scanned region itself describe this region's own numbering, so they are
     /// bounded by the request's own snapshot upper bound and must not state a floor below the
@@ -205,6 +211,19 @@ pub struct ScanRequest {
     /// shard consumed less than it still owes the rows in between. A shard of any region whose
     /// upper bound sits below its own cursor owes no row at all and is an invalid request.
     pub creator_cursor_shards: Option<CreatorCursorShards>,
+    /// Whether this is a piece-fenced read: every row it delivers must be the row of a piece
+    /// the caller fenced, and the read must prove which pieces it read to the end.
+    ///
+    /// Such a read states every piece it is asked for in [`Self::creator_cursor_shards`],
+    /// including its own numbering, and every piece states an upper bound. A piece of the
+    /// scanned region whose bound sits above the snapshot this read bound is refused instead of
+    /// capped: reporting it as read to the end without reading the rows it names would be a
+    /// proof the read cannot give. A row no piece of its creator selects, a row whose sequence
+    /// cannot be read, or a piece this build cannot resolve fails the read; it never falls back
+    /// to an ordinary scan.
+    ///
+    /// Only a holder-scoped piece payload sets this flag; every other reader leaves it `false`.
+    pub piece_fenced: bool,
     /// Optional hint for the distribution of time-series data.
     pub distribution: Option<TimeSeriesDistribution>,
     /// Optional hint from query-driven JSON type concretization.
@@ -301,6 +320,9 @@ impl Display for ScanRequest {
         }
         if self.read_row_sequence {
             write!(f, "{}read_row_sequence: true", delimiter.as_str())?;
+        }
+        if self.piece_fenced {
+            write!(f, "{}piece_fenced: true", delimiter.as_str())?;
         }
         if self.preserve_pk_dictionary_encoding {
             write!(

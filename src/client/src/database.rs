@@ -179,7 +179,7 @@ impl OutputMetrics {
         self.inner.metrics.read().unwrap().clone()
     }
 
-    /// Returns proved per-region watermarks.
+    /// Returns what each scanned region delivered, piece by piece.
     ///
     /// An entry's `creator` is the region that allocated the delivered rows' sequences, which
     /// differs from `scanned_region` after a split or merge moved a file.
@@ -236,22 +236,28 @@ impl OutputMetrics {
         Some(match metrics.scanned_regions {
             Some(scanned_regions) => scanned_regions
                 .into_iter()
-                .filter_map(|entry| entry.watermark.map(|seq| (entry.region_id, seq)))
-                .collect::<std::collections::HashMap<_, _>>(),
-        )
+                .collect::<std::collections::BTreeSet<_>>(),
+            None => reported_regions(&metrics),
+        })
     }
 
-    /// Returns all regions that participated in terminal metric collection,
-    /// including entries whose watermark is `None`.
-    pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
-        Some(
-            self.get()?
-                .region_watermarks
-                .into_iter()
-                .map(|entry| entry.region_id)
-                .collect::<std::collections::BTreeSet<_>>(),
-        )
+    /// Returns the regions that stated a terminal watermark of their own.
+    ///
+    /// Unlike [`Self::participating_regions`], a region that reported nothing is absent, however
+    /// surely the plan read it: this is the set a proof of delivery can be built on, not the set
+    /// of regions the query was over.
+    pub fn reported_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        Some(reported_regions(&self.get()?))
     }
+}
+
+/// The regions that stated a watermark, whatever the plan read.
+fn reported_regions(metrics: &RecordBatchMetrics) -> std::collections::BTreeSet<u64> {
+    metrics
+        .piece_watermarks
+        .iter()
+        .map(|piece| piece.scanned_region)
+        .collect()
 }
 
 /// Query output together with a handle for its terminal metrics.
@@ -280,9 +286,9 @@ impl OutputWithMetrics {
         }
     }
 
-    /// Returns proved per-region watermarks from the terminal metrics.
-    pub fn region_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
-        self.metrics.region_watermark_map()
+    /// Returns what each scanned region delivered, piece by piece, from the terminal metrics.
+    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
+        self.metrics.piece_watermarks()
     }
 
     /// Returns which creator's domains each scanned region found it holds, from the terminal
@@ -302,6 +308,11 @@ impl OutputWithMetrics {
     /// Returns the regions the query's plan scanned, from the terminal metrics.
     pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
         self.metrics.participating_regions()
+    }
+
+    /// Returns the regions that stated a terminal watermark, from the terminal metrics.
+    pub fn reported_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        self.metrics.reported_regions()
     }
 
     /// Drops the terminal metrics handle and returns the original output.
@@ -1195,9 +1206,11 @@ mod tests {
 
     fn terminal_metrics_json_with_seq(seq: u64) -> String {
         serde_json::to_string(&RecordBatchMetrics {
-            region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
-                region_id: 7,
-                watermark: Some(seq),
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 7,
+                creator: 7,
+                partition_expr: None,
+                seq_h: seq,
             }],
             ..Default::default()
         })
@@ -1426,9 +1439,11 @@ mod tests {
             schema,
             batch: Some(batch),
             metrics: RecordBatchMetrics {
-                region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
-                    region_id: 7,
-                    watermark: Some(42),
+                piece_watermarks: vec![PieceWatermark {
+                    scanned_region: 7,
+                    creator: 7,
+                    partition_expr: None,
+                    seq_h: 42,
                 }],
                 ..Default::default()
             },
@@ -1451,7 +1466,7 @@ mod tests {
             Some(std::collections::BTreeSet::from([7_u64]))
         );
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7_u64, 42_u64)]))
         );
     }
@@ -1471,7 +1486,7 @@ mod tests {
         assert!(matches!(output.output.data, OutputData::AffectedRows(3)));
         assert!(output.metrics.is_ready());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1494,7 +1509,7 @@ mod tests {
 
         assert!(output.metrics.is_ready());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1525,7 +1540,7 @@ mod tests {
             .expect("terminal metrics must become ready once the trailer arrives");
         assert!(output.metrics.completion_error().is_none());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1754,13 +1769,197 @@ mod tests {
 
         assert!(terminal_metrics.is_ready());
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 2)]))
         );
     }
 
+    /// A foreign piece's `seq_h` counts in the numbering of the region that allocated its rows,
+    /// so it never moves the holder's bound; the pieces still stay readable one by one for a
+    /// consumer that has to tell creators apart.
     #[test]
-    fn test_output_metrics_distinguishes_empty_region_watermarks_from_absence() {
+    fn test_output_metrics_keeps_a_foreign_piece_out_of_the_holder_bound() {
+        let metrics = OutputMetrics::default();
+        let pieces = vec![
+            PieceWatermark {
+                scanned_region: 1,
+                creator: 0,
+                partition_expr: None,
+                seq_h: 3,
+            },
+            PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: None,
+                seq_h: 20,
+            },
+        ];
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: pieces.clone(),
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.participating_regions(),
+            Some(std::collections::BTreeSet::from([1_u64]))
+        );
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)])),
+            "the foreign piece at 3 does not drag the holder's own bound down"
+        );
+        assert_eq!(metrics.piece_watermarks(), Some(pieces));
+    }
+
+    /// A holder's own entry is told apart by its creator alone: the holder reads the same numbers
+    /// whatever domain it is held in, so its entry counts with or without a partition expression.
+    #[test]
+    fn test_output_metrics_reads_a_holders_own_entry_in_any_domain() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: Some("piece".to_string()),
+                seq_h: 20,
+            }],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)]))
+        );
+    }
+
+    /// Two own entries of one holder state delivery of the same numbering up to each bound, so
+    /// the greater is what the holder is known to have read.
+    #[test]
+    fn test_output_metrics_takes_the_greater_of_a_holders_own_entries() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![
+                PieceWatermark {
+                    scanned_region: 1,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 7,
+                },
+                PieceWatermark {
+                    scanned_region: 1,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 20,
+                },
+            ],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)]))
+        );
+    }
+
+    /// The plan of a query read regions 1 and 2; region 1 reported its own delivery up to 10 and
+    /// region 2 reported nothing, as a datanode that still answers in the pre-upgrade shape does.
+    /// Participation is the plan's statement, so region 2 stays in it and its missing watermark
+    /// shows up against a set it did not shrink.
+    #[test]
+    fn test_output_metrics_reads_participation_from_the_plan_statement() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: None,
+                seq_h: 10,
+            }],
+            scanned_regions: Some(vec![1, 2]),
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.participating_regions(),
+            Some(std::collections::BTreeSet::from([1_u64, 2_u64]))
+        );
+        assert_eq!(
+            metrics.reported_regions(),
+            Some(std::collections::BTreeSet::from([1_u64]))
+        );
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 10_u64)]))
+        );
+    }
+
+    /// A frontend that predates the plan statement states nothing about its plan, and its report
+    /// is read as the regions that reported, which is all it says.
+    #[test]
+    fn test_output_metrics_falls_back_to_reports_without_a_plan_statement() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: None,
+                seq_h: 10,
+            }],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.participating_regions(),
+            Some(std::collections::BTreeSet::from([1_u64]))
+        );
+        assert_eq!(metrics.participating_regions(), metrics.reported_regions());
+    }
+
+    /// A plan that states it read no region is a statement, not an absence: no delivery stands in
+    /// for it, so participation stays empty and no advance can be built on it.
+    #[test]
+    fn test_output_metrics_reads_an_empty_plan_statement_as_no_participation() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            scanned_regions: Some(vec![]),
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.participating_regions(),
+            Some(std::collections::BTreeSet::new())
+        );
+        assert_eq!(
+            metrics.reported_regions(),
+            Some(std::collections::BTreeSet::new())
+        );
+    }
+
+    /// The two statements travel apart: a record written without the plan statement decodes as
+    /// having none, and a record that states an empty plan keeps that statement.
+    #[test]
+    fn test_terminal_metrics_json_distinguishes_a_plan_statement_from_its_absence() {
+        let absent = parse_terminal_metrics(
+            r#"{"elapsed_compute":0,"memory_usage":0,"plan_metrics":[],"piece_watermarks":[{"scanned_region":1,"creator":1,"seq_h":10}]}"#,
+        )
+        .unwrap();
+        assert_eq!(absent.scanned_regions, None);
+
+        let empty = parse_terminal_metrics(
+            r#"{"elapsed_compute":0,"memory_usage":0,"plan_metrics":[],"scanned_regions":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(empty.scanned_regions, Some(vec![]));
+
+        let stated = parse_terminal_metrics(
+            r#"{"elapsed_compute":0,"memory_usage":0,"plan_metrics":[],"scanned_regions":[1,2]}"#,
+        )
+        .unwrap();
+        assert_eq!(stated.scanned_regions, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn test_output_metrics_distinguishes_empty_piece_watermarks_from_absence() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics::default()));
 
@@ -1769,7 +1968,7 @@ mod tests {
             Some(std::collections::BTreeSet::new())
         );
         assert_eq!(
-            metrics.region_watermark_map(),
+            metrics.holder_watermark_map(),
             Some(std::collections::HashMap::new())
         );
     }

@@ -59,7 +59,7 @@ use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
 use crate::sst::file::{
-    self, FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+    FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
     fold_input_bound, input_substitution_bound,
 };
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
@@ -922,28 +922,27 @@ impl DefaultSstMerger {
 
         let mut metrics = Metrics::new(WriteType::Compaction);
         let region_metadata = context.region_metadata.clone();
-        let write_request = SstWriteRequest {
-            index_build_inputs,
-            op_type: OperationType::Compact,
-            metadata: region_metadata.clone(),
-            source,
-            cache_manager: context.cache_manager.clone(),
-            // Readers resolve file overrides before merge/dedup. Replacing
-            // their effective sequences here could promote old rows above
-            // versions in SSTs that were not part of this merge.
-            max_sequence: None,
-            sst_write_format,
-            preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
-            index_options,
-            index_config,
-            inverted_index_config,
-            fulltext_index_config,
-            bloom_filter_index_config,
-        };
         let sst_infos = context
             .access_layer
             .write_sst_with_context(
-                write_request,
+                SstWriteRequest {
+                    index_build_inputs,
+                    op_type: OperationType::Compact,
+                    metadata: region_metadata.clone(),
+                    source,
+                    cache_manager: context.cache_manager.clone(),
+                    // Readers resolve file overrides before merge/dedup. Replacing
+                    // their effective sequences here could promote old rows above
+                    // versions in SSTs that were not part of this merge.
+                    max_sequence: None,
+                    sst_write_format,
+                    preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+                    index_options,
+                    index_config,
+                    inverted_index_config,
+                    fulltext_index_config,
+                    bloom_filter_index_config,
+                },
                 &write_opts,
                 &mut metrics,
                 SstWriteContext {
@@ -1765,6 +1764,15 @@ mod tests {
                 ..dummy_file_meta()
             })
         };
+        let foreign_input = |barrier: u64| {
+            let file_id = FileId::random();
+            new_file_handle(FileMeta {
+                region_id: RegionId::new(1, 2),
+                file_id,
+                sequence: NonZeroU64::new(barrier),
+                ..dummy_file_meta()
+            })
+        };
         let unproved_input = new_file_handle(FileMeta {
             region_id,
             file_id: FileId::random(),
@@ -1797,6 +1805,17 @@ mod tests {
                 &FileFormat::Parquet
             ),
             "a foreign input cannot make the output prove itself"
+        );
+        // A foreign input's rows are written with the barrier the file was admitted at, whatever
+        // numbers its own bytes carry, so that barrier bounds every object of the merge.
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(101)),
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), foreign_input(101)],
+                &FileFormat::Parquet
+            ),
+            "a foreign input bounds the output by the barrier it was admitted at"
         );
         // A non-Parquet output states nothing even when every input is proved.
         assert_eq!(

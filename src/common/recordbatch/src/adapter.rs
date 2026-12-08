@@ -34,7 +34,9 @@ use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_expr::create_physical_expr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, CustomMetricValue, MetricValue};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, CustomMetricValue, ExecutionPlanMetricsSet, MetricBuilder, MetricValue,
+};
 use datafusion::physical_plan::{
     DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
     RecordBatchStream as DfRecordBatchStream, accept,
@@ -697,26 +699,40 @@ pub struct RecordBatchMetrics {
     /// Region id that should receive query-load metrics for this scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_load_region_id: Option<u64>,
-    /// Per-region watermark for incremental-read checkpoint advancement.
+    /// Fine-grained watermarks for incremental-read checkpoint advancement.
     ///
     /// Each entry states a boundary one scanned region read one piece to. A consumer
     /// advancing an incremental read compares `creator` with `scanned_region`: they are
     /// equal in a normal round, and differ after a region was split or merged, because
     /// a file keeps the numbers of the region that allocated its rows.
     ///
-    /// - `Some(seq)`: the query proved it safely read up to `seq`; downstream
-    ///   may advance the checkpoint to this value.
-    /// - `None`: the region participated but the query could not prove a safe
-    ///   read upper-bound, so the checkpoint must not advance for this region.
+    /// A datanode that has not been upgraded answers with the older region-keyed
+    /// `region_watermarks` field instead, which is not read here, so its metrics arrive with
+    /// this list empty. That is declared behaviour, not a decoding error: a round that states
+    /// nothing cannot prove what it consumed, so a consumer advancing an incremental read
+    /// falls back to a full snapshot recompute for as long as the rolling-upgrade window
+    /// leaves such a datanode in the cluster, and resumes incremental advancement once every
+    /// datanode reports this field. The read is pinned by
+    /// `test_recordbatch_metrics_ignores_region_keyed_watermarks`.
+    ///
+    /// That fallback rests on [`Self::scanned_regions`]: the regions such a datanode's branches
+    /// covered are named by the plan, so a region that arrives here with no entry is refused
+    /// instead of read as "the round covered only the regions that spoke".
     ///
     /// Omitted when empty for backward compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub region_watermarks: Vec<RegionWatermarkEntry>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RegionWatermarkEntry {
-    pub region_id: u64,
+    pub piece_watermarks: Vec<PieceWatermark>,
+    /// The regions the query's plan scanned, whatever each of them reported.
+    ///
+    /// Stated by a reader that knows its own plan: every region the plan asked a scan of, in
+    /// ascending order. It is what makes a terminal report comparable with the plan that
+    /// produced it, because it does not come from the reports themselves.
+    ///
+    /// `None` states nothing about the plan — a reader that predates this field. `Some(empty)`
+    /// is a statement that the plan read no region, which no delivery can stand in for.
+    ///
+    /// Omitted when absent for backward compatibility; an empty list is kept because it is a
+    /// statement and not an absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_regions: Option<Vec<u64>>,
     /// Which creator's value domains each scanned region found it holds, stated by a round that
@@ -2035,7 +2051,7 @@ mod test {
     }
 
     #[test]
-    fn test_recordbatch_metrics_deserializes_without_region_watermarks() {
+    fn test_recordbatch_metrics_deserializes_without_piece_watermarks() {
         let metrics: RecordBatchMetrics = serde_json::from_value(json!({
             "elapsed_compute": 12,
             "memory_usage": 34,
@@ -2043,9 +2059,23 @@ mod test {
         }))
         .unwrap();
 
-        assert!(metrics.region_watermarks.is_empty());
+        assert!(metrics.piece_watermarks.is_empty());
         assert_eq!(metrics.elapsed_compute, 12);
         assert_eq!(metrics.memory_usage, 34);
+    }
+
+    /// A record written while watermarks were still per region reads as having delivered none.
+    #[test]
+    fn test_recordbatch_metrics_ignores_region_keyed_watermarks() {
+        let metrics: RecordBatchMetrics = serde_json::from_value(json!({
+            "elapsed_compute": 1,
+            "memory_usage": 2,
+            "plan_metrics": [],
+            "region_watermarks": [{ "region_id": 42, "watermark": 7 }]
+        }))
+        .unwrap();
+
+        assert!(metrics.piece_watermarks.is_empty());
     }
 
     #[test]
@@ -2065,16 +2095,20 @@ mod test {
     }
 
     #[test]
-    fn test_recordbatch_metrics_region_watermarks_serde_roundtrip() {
+    fn test_recordbatch_metrics_piece_watermarks_serde_roundtrip() {
         let metrics = RecordBatchMetrics {
-            region_watermarks: vec![
-                RegionWatermarkEntry {
-                    region_id: 1,
-                    watermark: Some(100),
+            piece_watermarks: vec![
+                PieceWatermark {
+                    scanned_region: 7,
+                    creator: 7,
+                    partition_expr: None,
+                    seq_h: 100,
                 },
-                RegionWatermarkEntry {
-                    region_id: 2,
-                    watermark: None,
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: Some(r#"{"Expr":{"op":"GtEq"}}"#.to_string()),
+                    seq_h: 9,
                 },
             ],
             ..Default::default()
@@ -2082,15 +2116,53 @@ mod test {
 
         let value = serde_json::to_value(&metrics).unwrap();
         assert_eq!(
-            value.get("region_watermarks").unwrap(),
+            value.get("piece_watermarks").unwrap(),
             &json!([
-                { "region_id": 1, "watermark": 100 },
-                { "region_id": 2 }
+                { "scanned_region": 7, "creator": 7, "seq_h": 100 },
+                { "scanned_region": 3, "creator": 1, "partition_expr": r#"{"Expr":{"op":"GtEq"}}"#, "seq_h": 9 }
             ])
         );
 
         let decoded: RecordBatchMetrics = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.region_watermarks, metrics.region_watermarks);
+        assert_eq!(decoded.piece_watermarks, metrics.piece_watermarks);
+    }
+
+    /// What the plan read and what the scans reported are two statements: a reader that states
+    /// both is read back with both, and one that states neither keeps them apart as absent rather
+    /// than as an empty list.
+    #[test]
+    fn test_recordbatch_metrics_keeps_the_plan_regions_apart_from_an_absence() {
+        let metrics = RecordBatchMetrics {
+            scanned_regions: Some(vec![3, 7]),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(value.get("scanned_regions").unwrap(), &json!([3, 7]));
+        assert!(value.get("piece_watermarks").is_none());
+
+        let decoded: RecordBatchMetrics = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.scanned_regions, Some(vec![3, 7]));
+
+        let silent: RecordBatchMetrics = serde_json::from_value(json!({
+            "elapsed_compute": 1,
+            "memory_usage": 2,
+            "plan_metrics": []
+        }))
+        .unwrap();
+        assert_eq!(silent.scanned_regions, None);
+
+        let empty_plan: RecordBatchMetrics = serde_json::from_value(json!({
+            "elapsed_compute": 1,
+            "memory_usage": 2,
+            "plan_metrics": [],
+            "scanned_regions": []
+        }))
+        .unwrap();
+        assert_eq!(
+            empty_plan.scanned_regions,
+            Some(vec![]),
+            "a plan that read no region is a statement, not an absence"
+        );
     }
 
     fn plan_metrics(level: usize, plan: &str, metrics: &[(&str, usize)]) -> PlanMetrics {
@@ -2324,6 +2396,6 @@ mod test {
     #[test]
     fn test_recordbatch_metrics_skips_empty_piece_watermarks_on_serialize() {
         let value = serde_json::to_value(RecordBatchMetrics::default()).unwrap();
-        assert!(value.get("region_watermarks").is_none());
+        assert!(value.get("piece_watermarks").is_none());
     }
 }

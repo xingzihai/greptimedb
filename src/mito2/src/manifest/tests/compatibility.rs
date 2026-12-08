@@ -115,59 +115,6 @@ fn test_file_meta_dedup_marker_trust_is_optional() {
     );
 }
 
-#[test]
-fn test_file_meta_row_sequence_provenance_is_optional() {
-    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
-    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
-        panic!("expected edit");
-    };
-    // A manifest that predates the statement still decodes, and re-encoding
-    // does not invent the field.
-    let legacy = &edit.files_to_add[0];
-    assert!(legacy.row_sequence_provenance.is_none());
-    assert!(!legacy.has_original_row_sequences());
-    assert!(
-        serde_json::to_value(legacy)
-            .unwrap()
-            .get("row_sequence_provenance")
-            .is_none()
-    );
-}
-
-/// The substitution bound is optional in a manifest, and a stated one survives the round
-/// trip, including the zero sentinel.
-#[test]
-fn test_file_meta_substituted_cut_is_optional() {
-    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
-    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
-        panic!("expected edit");
-    };
-    let legacy = &edit.files_to_add[0];
-    assert_eq!(None, legacy.row_sequence_provenance);
-    assert!(
-        serde_json::to_value(legacy)
-            .unwrap()
-            .get("row_sequence_provenance")
-            .is_none()
-    );
-
-    for cut in [0, 7] {
-        let stated = FileMeta {
-            row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(cut)),
-            ..legacy.clone()
-        };
-        assert_ne!(legacy, &stated);
-        // A bound is never the affirmative statement, so a physical read stays closed.
-        assert!(!stated.has_original_row_sequences());
-        let encoded = serde_json::to_value(&stated).unwrap();
-        assert_eq!(
-            json!({"substituted_up_to": {"cut": cut}}),
-            encoded["row_sequence_provenance"]
-        );
-        assert_eq!(stated, serde_json::from_value::<FileMeta>(encoded).unwrap());
-    }
-}
-
 #[rstest::rstest]
 #[case("table_compaction")]
 #[case("extensions")]
@@ -202,4 +149,38 @@ fn test_prototype_task_state_is_not_silently_discarded(#[case] field: &str) {
         RegionCheckpoint::decode(&serde_json::to_vec(&checkpoint).unwrap()),
         Err(crate::error::Error::UnsupportedOperation { .. })
     ));
+}
+
+/// The substitution bound is optional in a manifest, and a stated one survives the round
+/// trip, including the zero sentinel.
+#[test]
+fn test_file_meta_substituted_cut_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    let legacy = &edit.files_to_add[0];
+    assert_eq!(None, legacy.row_sequence_provenance);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("row_sequence_provenance")
+            .is_none()
+    );
+
+    for cut in [0, 7] {
+        let stated = FileMeta {
+            row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(cut)),
+            ..legacy.clone()
+        };
+        assert_ne!(legacy, &stated);
+        // A bound is never the affirmative statement, so a physical read stays closed.
+        assert!(!stated.has_original_row_sequences());
+        let encoded = serde_json::to_value(&stated).unwrap();
+        assert_eq!(
+            json!({"substituted_up_to": {"cut": cut}}),
+            encoded["row_sequence_provenance"]
+        );
+        assert_eq!(stated, serde_json::from_value::<FileMeta>(encoded).unwrap());
+    }
 }

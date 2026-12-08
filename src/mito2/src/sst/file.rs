@@ -2480,7 +2480,6 @@ mod tests {
 
             let non_parquet = FileMeta {
                 format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                    manifest_size: 0,
                     parts: Default::default(),
                 })),
                 ..substituted.clone()

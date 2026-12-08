@@ -19,8 +19,7 @@ pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::{BitAnd, BitOrAssign};
@@ -41,7 +40,9 @@ use common_telemetry::{debug, error, tracing, warn};
 use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::DisplayFormatType;
+use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
 use datafusion_expr::Expr;
@@ -78,9 +79,9 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
-    SequenceRangeUnsupportedSnafu,
+    ComputeArrowSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    JoinSnafu, PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
+    SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -110,6 +111,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::flat_format::sequence_column_index;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -481,6 +483,18 @@ impl ScanRegion {
             || self.version.options.sst_format == Some(crate::sst::FormatType::Narthex)
     }
 
+    /// Whether the pieces this read states decide only how a delivered row is reported.
+    ///
+    /// A full or bootstrap round reads every row its filters select: the pieces it states name the
+    /// piece a delivered row belongs to, not where the read starts, so nothing it states may drop
+    /// a row. Only an exact `(C, H]` delta — and a fence, which states both ends of every piece it
+    /// reads — bounds rows by them.
+    fn pieces_report_only(&self) -> bool {
+        self.request.read_row_sequence
+            && !self.request.exact_sequence_range
+            && !self.request.piece_fenced
+    }
+
     /// The cursor shards this exact read filters with: validated against the request's own exact
     /// range, and capped by this region's snapshot `H`.
     ///
@@ -536,6 +550,9 @@ impl ScanRegion {
                          which rows it already consumed"
                     .to_string(),
             }
+            .fail();
+        }
+        let Some(shards) = shards else {
             return Ok(None);
         };
         if !self.request.read_row_sequence {
@@ -555,23 +572,23 @@ impl ScanRegion {
             }
             .fail();
         }
-        let Some(SequenceRange::GtLtEq {
-            min: floor,
-            max: own_upper,
-        }) = sequence_range
-        else {
-            if self.pieces_report_only() {
-                return Ok(None);
+        // A read that bounds no row has no region-level range to cap its own pieces with: its
+        // own pieces end at the snapshot it binds, and where it binds none they keep the bounds
+        // they state.
+        let (floor, own_upper) = match sequence_range {
+            Some(SequenceRange::GtLtEq { min, max }) => (min, Some(max)),
+            _ if self.pieces_report_only() => (0, self.request.memtable_max_sequence),
+            _ => {
+                return SequenceRangeUnsupportedSnafu {
+                    region_id: self.region_id(),
+                    min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                    max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                    reason: "a physical-sequence read requires the exact `(min, max]` range it is \
+                             a row-level form of, and this scan could not prove one"
+                        .to_string(),
+                }
+                .fail();
             }
-            return SequenceRangeUnsupportedSnafu {
-                region_id: self.region_id(),
-                min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
-                max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
-                reason: "a physical-sequence read requires the exact `(min, max]` range it is a \
-                         row-level form of, and this scan could not prove one"
-                    .to_string(),
-            }
-            .fail();
         };
 
         let own_region = self.region_id().as_u64();
@@ -657,7 +674,7 @@ impl ScanRegion {
                         return SequenceRangeUnsupportedSnafu {
                             region_id: self.region_id(),
                             min_seq: floor,
-                            max_seq: own_upper,
+                            max_seq: own_upper.unwrap_or_default(),
                             reason: format!(
                                 "the request floor {floor} exceeds the floor {} of a cursor shard \
                                  of this region, so the shard still owes rows the file-level \
@@ -830,6 +847,26 @@ impl ScanRegion {
 
     /// The floor of this scan's memtable ranges.
     ///
+    /// A memtable holds only rows this region allocated, so a physical read bounds it by its own
+    /// pieces: the least advanced of them is the number below which every own row is already
+    /// consumed. The region-level floor carries no such statement there — it is a bound on a
+    /// region, not on the piece a row belongs to. A request that names no own piece, a read that
+    /// bounds no row at all ([`Self::pieces_report_only`]), and every read that is not a physical
+    /// one keep the floor they state ([`ScanRequest::memtable_min_sequence`]).
+    fn memtable_floor(
+        &self,
+        shards: Option<&BTreeMap<u64, Vec<CursorShard>>>,
+    ) -> Option<SequenceNumber> {
+        if !self.request.read_row_sequence || self.pieces_report_only() {
+            return self.request.memtable_min_sequence;
+        }
+        let own = shards
+            .and_then(|shards| shards.get(&self.region_id().as_u64()))
+            .filter(|shards| !shards.is_empty());
+        own.and_then(|shards| shards.iter().map(|shard| shard.seq).min())
+            .or(self.request.memtable_min_sequence)
+    }
+
     /// A domain is the identity of the partition expression a file was written under, and `None`
     /// for a file that states none. It is read from the file metadata of the manifest only, so
     /// stating the layout costs no scan and no row.
@@ -864,7 +901,7 @@ impl ScanRegion {
                 .map(|(creator, domains)| {
                     let shards = domains
                         .into_iter()
-                        .map(|domain| CursorShard::new(domain, 0))
+                        .map(|domain| CursorShard::new(creator, domain, 0))
                         .collect();
                     (creator, shards)
                 })
@@ -973,6 +1010,13 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
+        if self.request.piece_fenced && !self.request.read_row_sequence {
+            return InvalidRequestSnafu {
+                region_id: self.region_id(),
+                reason: "a piece-fenced read must read the physical row sequence".to_string(),
+            }
+            .fail();
+        }
         if self.request.read_row_sequence && self.use_series_scan() {
             // The series reader builds its own streams from the series it collects and never
             // applies a per-piece cursor, so it cannot serve a physical-sequence read.
@@ -1029,6 +1073,7 @@ impl ScanRegion {
             .fail();
         }
         let creator_cursor_shards = self.exact_creator_cursor_shards(sequence_range)?;
+        let memtable_floor = self.memtable_floor(creator_cursor_shards.as_deref());
         let memtables = self.version.memtables.list_memtables_with_time_ranges();
         // Skip empty memtables and memtables out of time range.
         let mut mem_range_builders = Vec::new();
@@ -1065,7 +1110,7 @@ impl ScanRegion {
                 RangesOptions::default()
                     .with_predicate(predicate.clone())
                     .with_sequence(SequenceRange::new(
-                        self.request.memtable_min_sequence,
+                        memtable_floor,
                         self.request.memtable_max_sequence,
                     ))
                     .with_pre_filter_mode(filter_mode),
@@ -1117,6 +1162,7 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        let pieces_report_only = self.pieces_report_only();
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
             .with_predicate(predicate)
@@ -1193,7 +1239,6 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
-        if self.experimental_metadata_aggr
         // A metadata-only answer reads no row, so it cannot show that a fenced piece was read:
         // a fenced scan always reads them.
         if self.experimental_metadata_aggr
@@ -1600,6 +1645,14 @@ pub struct ScanInput {
     /// Whether the scan keeps the physical `__sequence` column of a file another region
     /// created and filters its rows by [`ScanInput::creator_slice_cursors`].
     pub(crate) read_row_sequence: bool,
+    /// Whether the pieces of [`ScanInput::creator_slice_cursors`] only decide how a delivered row
+    /// is reported, because the read states no range to bound them against (the request names no
+    /// exact range and fences nothing).
+    pub(crate) pieces_report_only: bool,
+    /// Whether this read is fenced to the pieces [`ScanInput::creator_slice_cursors`] states:
+    /// every row it delivers must belong to one of them, and every piece it was fenced to that
+    /// the whole scan read to the end is reported as such.
+    pub(crate) piece_fenced: bool,
     /// Per-region piece cursors of a physical-sequence read, keyed by the region that allocated
     /// the numbers ([`ScanRequest::creator_cursor_shards`]).
     pub(crate) creator_slice_cursors: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
@@ -1703,7 +1756,6 @@ impl ScanInput {
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
             read_row_sequence: self.read_row_sequence,
-            creator_slice_cursors: self.creator_slice_cursors.clone(),
             pieces_report_only: self.pieces_report_only,
             piece_fenced: self.piece_fenced,
             creator_slice_cursors: self.creator_slice_cursors.clone(),
@@ -1727,6 +1779,7 @@ impl ScanInput {
         access_layer: AccessLayerRef,
         mapper: FlatProjectionMapper,
     ) -> ScanInputBuilder {
+        let scanned_region = mapper.metadata().region_id.as_u64();
         ScanInputBuilder {
             input: ScanInput {
                 exact_num_rows: None,
@@ -1762,6 +1815,8 @@ impl ScanInput {
                 snapshot_sequence: None,
                 sequence_range: None,
                 read_row_sequence: false,
+                pieces_report_only: false,
+                piece_fenced: false,
                 creator_slice_cursors: None,
                 report_bound: None,
                 committed_sequence: 0,
@@ -2408,6 +2463,7 @@ impl ScanInput {
             .decode_primary_key_values(decode_pk_values)
             .read_row_sequence(self.read_row_sequence)
             .creator_slice_cursors(self.creator_mode_cursors(file))
+            .piece_fenced(self.piece_fenced)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -3055,7 +3111,8 @@ impl ScanInput {
     /// file stays unbounded above instead.
     ///
     /// `None` means this scan has no cursor of the file's region (or is not a
-    /// physical-sequence read at all).
+    /// physical-sequence read at all). An own file of a region the map never named keeps the
+    /// scan's own bound instead ([`ScanInput::row_sequence_filter`]).
     pub(crate) fn creator_domain_sequence_range(
         &self,
         file: &FileHandle,
@@ -3113,9 +3170,10 @@ impl ScanInput {
     /// to rather than against one floor for the whole region.
     ///
     /// `None` means the per-row rule cannot narrow the file's floor any further: no cursor of the
-    /// file's region is known (`row_sequence_filter` still fails an adopted file closed).
+    /// file's region is known (`row_sequence_filter` still fails an adopted file closed), or the
+    /// read bounds no row by its pieces at all.
     pub(crate) fn creator_mode_cursors(&self, file: &FileHandle) -> Option<Arc<Vec<CursorShard>>> {
-        if !self.read_row_sequence {
+        if !self.read_row_sequence || self.pieces_report_only {
             return None;
         }
         let meta = file.meta_ref();
@@ -3132,9 +3190,12 @@ impl ScanInput {
     /// A file of **this** region whose region states no cursor keeps the scan's own `(C, H]`: its
     /// rows carry this region's numbers, and the selection proved the column holds them
     /// (`FileMeta::has_original_row_sequences`), so the bound applies without asking the
-    /// target-effective marker, which states nothing about the encoded bytes. For a file of
-    /// another region that bound is no answer — the holder's `(C, H]` states nothing about a
-    /// number another region allocated — so a file whose creator states no cursor fails closed.
+    /// target-effective marker, which states nothing about the encoded bytes. A region the cursor
+    /// map never named states no floor, so `C` is `0` there: every row it numbered itself is
+    /// still owed up to the snapshot, which is what a region the map has never seen owes. For a
+    /// file of another region that bound is no answer — the holder's `(C, H]` states nothing
+    /// about a number another region allocated — so a file whose creator states no cursor fails
+    /// closed.
     ///
     /// `Ok(None)` only when the scan is not a physical-sequence read, or when it bounds no row by
     /// its pieces ([`ScanInput::pieces_report_only`]): a full round names the pieces it reads,
@@ -3142,7 +3203,7 @@ impl ScanInput {
     /// `0` like every other row, filed under that creator's whole domain
     /// ([`Self::state_read_pieces`]).
     pub(crate) fn row_sequence_filter(&self, file: &FileHandle) -> Result<Option<SequenceRange>> {
-        if !self.read_row_sequence {
+        if !self.read_row_sequence || self.pieces_report_only {
             return Ok(None);
         }
         if let Some(range) = self.creator_domain_sequence_range(file)? {
@@ -3656,14 +3717,24 @@ pub(crate) fn exact_sequence_range(
         files.push(file.clone());
     }
 
+    // A physical-sequence read of a region the cursor map has never named states no floor of its
+    // own, yet every row it numbered itself is still owed: its own files are bounded from 0 up to
+    // the scan's own `H`, and the rows of a file it adopted are bounded by that file's creator.
+    let floor = match min {
+        Some(min) => Some(min),
+        None if physical_read => Some(0),
+        None => None,
+    };
     let sequence_range = match (
         request.exact_sequence_range,
-        min,
+        floor,
         version.options.preserve_row_sequence,
         request.memtable_max_sequence,
         files_allow_exact_range,
     ) {
-        (true, Some(min), true, Some(max), true) => Some(SequenceRange::GtLtEq { min, max }),
+        (true, Some(floor), true, Some(max), true) => {
+            Some(SequenceRange::GtLtEq { min: floor, max })
+        }
         _ => None,
     };
     Ok((files, sequence_range))

@@ -26,14 +26,14 @@ use datatypes::arrow::array::UInt64Array;
 use datatypes::value::Value;
 use futures::TryStreamExt;
 use partition::expr::{Operand, PartitionExpr, col as partition_col};
-use store_api::region_engine::RegionEngine;
+use store_api::region_engine::{QueryScanContext, RegionEngine};
 use store_api::region_request::RegionRequest;
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
-use crate::read::stream::ScanBatch;
+use crate::read::stream::{ScanBatch, ScanBatchStream};
 use crate::region::version::VersionBuilder;
 use crate::sst::file::{FileMeta, RowSequenceProvenance};
 use crate::sst::file_purger::NoopFilePurger;
@@ -179,6 +179,26 @@ pub(crate) async fn create_region(
     schema
 }
 
+/// Creates the same region, held in `domain` as its partition expression.
+pub(crate) async fn create_region_in_domain(
+    engine: &MitoEngine,
+    region: RegionId,
+    domain: &PartitionExpr,
+) -> Vec<ColumnSchema> {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "primary_key")
+        .partition_expr_json(Some(domain.as_json_str().unwrap()))
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    schema
+}
+
 /// Writes five rows of the series `1` (the piece `[0, 5)`) and one row of the series `6` (the
 /// piece `[5, 9)`), so the numbers 1..5 belong to the left piece and 6 to the right one.
 pub(crate) async fn put_two_pieces(engine: &MitoEngine, region: RegionId, schema: &[ColumnSchema]) {
@@ -202,7 +222,12 @@ pub(crate) async fn scan_row_sequences(
     region: RegionId,
     request: ScanRequest,
 ) -> Vec<(i64, u64)> {
-    let mut stream = engine.scan_batch(region, request, true).await.unwrap();
+    let stream = engine.scan_batch(region, request, true).await.unwrap();
+    collect_row_sequences(stream).await
+}
+
+/// The `(timestamp, sequence)` of every surviving row of `stream`, sorted.
+pub(crate) async fn collect_row_sequences(mut stream: ScanBatchStream) -> Vec<(i64, u64)> {
     let mut rows = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         let ScanBatch::RecordBatch(batch) = batch else {
@@ -409,7 +434,6 @@ async fn test_piece_scan_keeps_a_row_owed_by_any_selecting_piece() {
     ];
 
     let region = RegionId::new(1, 1);
-    let schema = create_region(&engine, region, "primary_key").await;
     let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
@@ -463,7 +487,6 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
     let expected = vec![(0, 1), (1000, 2), (2000, 3), (3000, 4)];
 
     let region = RegionId::new(1, 1);
-    let schema = create_region(&engine, region, "primary_key").await;
     let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
@@ -752,11 +775,18 @@ async fn test_piece_scan_reports_an_adopted_file_in_its_creators_clock() {
                 partition_expr: None,
                 seq_h: 9,
             },
-        )
-        .await;
-        if flush {
-            test_util::flush_region(&engine, region, None).await;
-        }
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: None,
+                seq_h: 2,
+            },
+        ],
+        report,
+        "an adopted file reports the greatest sequence its creator allocated, and the holder's own \
+         file its own"
+    );
+}
 
 /// A report mirrors the request, not the file it read: the creator was asked for its whole domain,
 /// so the boundary its file states is reported under that piece — neither the domain its file was
@@ -1161,12 +1191,7 @@ async fn test_piece_scan_keeps_each_own_piece_cursor_across_rounds() {
             0,
             10,
         )
-        .await;
-        assert_eq!(
-            all_rows, rows,
-            "region {region} ({format}, flushed: {flush}): every row of tag 7 is selected by both \
-             expressions and numbered 1..8"
-        );
+    };
 
     let first = round(3, 6);
     let rows = scan_row_sequences(&engine, region, first.clone()).await;
@@ -2083,8 +2108,15 @@ async fn test_piece_scan_refuses_an_unproved_file_and_a_legacy_read_keeps_it() {
 
 /// The one file the region holds after a flush.
 fn only_file(engine: &MitoEngine, region: RegionId) -> FileMeta {
+    let mut files = files_of(engine, region);
+    assert_eq!(1, files.len(), "the flush wrote exactly one file");
+    files.pop().unwrap()
+}
+
+/// Every file the region holds.
+fn files_of(engine: &MitoEngine, region: RegionId) -> Vec<FileMeta> {
     let region = engine.get_region(region).unwrap();
-    let files = region
+    region
         .version()
         .ssts
         .levels()

@@ -38,7 +38,8 @@ use datatypes::vectors::Helper;
 use futures::TryStreamExt;
 use query::QueryEngineRef;
 use query::options::{
-    FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
+    FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE, FLOW_PIECE_HOLDERS, FLOW_READ_ROW_SEQUENCE,
     FLOW_RETURN_REGION_SEQ,
 };
 use query::query_engine::DefaultSerializer;
@@ -142,6 +143,27 @@ fn scheduled_time_millis(scheduled_time_secs: i64) -> Result<i64, Error> {
         }
         .build()
     })
+}
+
+/// Whether `plan` can finish without draining every source it reads: a limit, a sort that keeps
+/// only its first rows, or a scan bounded by a fetch. A fenced round must not dispatch one, since
+/// the round is complete only when every source branch it fenced was drained.
+fn plan_can_stop_early(plan: &LogicalPlan) -> bool {
+    let mut early = false;
+    let _ = plan.apply(|node| {
+        early = match node {
+            LogicalPlan::Limit(_) => true,
+            LogicalPlan::Sort(sort) => sort.fetch.is_some(),
+            LogicalPlan::TableScan(scan) => scan.fetch.is_some(),
+            _ => false,
+        };
+        Ok(if early {
+            datafusion_common::tree_node::TreeNodeRecursion::Stop
+        } else {
+            datafusion_common::tree_node::TreeNodeRecursion::Continue
+        })
+    });
+    early
 }
 
 /// The task's config, immutable once created
@@ -339,6 +361,21 @@ pub struct PlanInfo {
     pub coverage: QueryCoverage,
 }
 
+/// One piece a caller fences an incremental delta to: the holder that must read it, the region
+/// that allocated the rows it covers, the expression it is held in, and the half-open range
+/// `(after, until]` of the creator's numbering it owes.
+///
+/// `after == until` is an empty piece: it owes no row, and the read states it as read to the end
+/// rather than turning it into an open scan.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FencedPiece {
+    pub scanned_region: u64,
+    pub creator: u64,
+    pub partition_expr: Option<String>,
+    pub after: u64,
+    pub until: u64,
+}
+
 #[derive(Clone)]
 pub enum QueryCoverage {
     /// Explicit full-query snapshot coverage, e.g. TQL or evaluation-interval
@@ -362,6 +399,14 @@ pub enum QueryCoverage {
     /// execution guard and every checkpoint transition. Default execution
     /// rejects it, and its bounds are validated before dispatch.
     FencedIncrementalDelta { high: BTreeMap<u64, u64> },
+    /// A caller-fenced incremental delta over the pieces `pieces` states, each read by the
+    /// holder it names of `(after, until]` in its creator's numbering.
+    ///
+    /// Raw [`BatchingTask::execute_plan_unlocked`] only: the caller owns the execution guard and
+    /// every checkpoint transition. Nothing is read from or written to the task's checkpoints —
+    /// the pieces are the whole fence — and a round succeeds only when every piece is reported
+    /// read to the end of exactly the range it was fenced with.
+    PieceFencedIncrementalDelta { pieces: Vec<FencedPiece> },
 }
 
 impl QueryCoverage {
@@ -370,7 +415,9 @@ impl QueryCoverage {
     fn is_incremental_delta(&self) -> bool {
         matches!(
             self,
-            Self::IncrementalDelta | Self::FencedIncrementalDelta { .. }
+            Self::IncrementalDelta
+                | Self::FencedIncrementalDelta { .. }
+                | Self::PieceFencedIncrementalDelta { .. }
         )
     }
 
@@ -980,7 +1027,7 @@ impl BatchingTask {
         let participating = metrics.participating_regions().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no participating-region proof".to_string(),
         })?;
-        let high = metrics.region_watermark_map().context(UnexpectedSnafu {
+        let high = metrics.holder_watermark_map().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no terminal watermark proof".to_string(),
         })?;
         if participating.len() != lower.len()
@@ -1268,7 +1315,11 @@ impl BatchingTask {
         coverage: &QueryCoverage,
     ) -> Result<Option<(usize, Duration)>, Error> {
         let flow_id = self.config.flow_id;
-        if matches!(coverage, QueryCoverage::FencedIncrementalDelta { .. }) {
+        if matches!(
+            coverage,
+            QueryCoverage::FencedIncrementalDelta { .. }
+                | QueryCoverage::PieceFencedIncrementalDelta { .. }
+        ) {
             return InvalidQuerySnafu {
                 reason: format!(
                     "Flow {flow_id} fenced incremental delta is raw-only: its caller owns checkpoint transitions"
@@ -1309,8 +1360,11 @@ impl BatchingTask {
     /// still restores the supplied dirty work before returning `Ok(None)`.
     ///
     /// This is the only entry point that accepts
-    /// [`QueryCoverage::FencedIncrementalDelta`]; it validates the fence against
-    /// the live checkpoints before dispatch and leaves advancement to its caller.
+    /// [`QueryCoverage::FencedIncrementalDelta`] and
+    /// [`QueryCoverage::PieceFencedIncrementalDelta`]; it validates the fence before dispatch
+    /// and leaves advancement to its caller. A piece-fenced delta succeeds only as a whole
+    /// round: its plan must drain every holder it fenced, and a round whose holders were not all
+    /// accounted for is returned as a failure, not as a success with a fence nobody enforced.
     pub async fn execute_plan_unlocked(
         &self,
         engine: &QueryEngineRef,
@@ -1321,6 +1375,34 @@ impl BatchingTask {
     ) -> Result<Option<(Result<OutputWithMetrics, Error>, Duration)>, Error> {
         let instant = Instant::now();
         let flow_id = self.config.flow_id;
+
+        // A piece-fenced delta carries its whole fence: the pieces, their holders and their
+        // bounds. It reads nothing from the task's checkpoints, so no checkpoint state can make
+        // it dispatch a different range than the caller fenced, and an empty fence executes
+        // nothing at all.
+        if let QueryCoverage::PieceFencedIncrementalDelta { pieces } = coverage {
+            if pieces.is_empty() {
+                debug!(
+                    "Flow {flow_id} piece-fenced incremental delta states no piece; not executing"
+                );
+                self.restore_dirty_windows(dirty_restore);
+                return Ok(None);
+            }
+            for piece in pieces {
+                if piece.until < piece.after {
+                    return InvalidQuerySnafu {
+                        reason: format!(
+                            "Flow {flow_id} fenced piece of region {} creator {} states an upper bound {} below its own cursor {}, which owes no row at all",
+                            piece.scanned_region,
+                            piece.creator,
+                            piece.until,
+                            piece.after
+                        ),
+                    }
+                    .fail();
+                }
+            }
+        }
 
         // A caller-fenced incremental delta reads `(checkpoints, high]` on every
         // source region, so its fence is proved before any rewrite or dispatch.
@@ -1399,10 +1481,38 @@ impl BatchingTask {
             Some(execution) => execution.rewrite_plan(self, plan)?,
             None => plan,
         };
+        // A piece-fenced round is complete only when every source branch it fenced is drained.
+        // An operator that can stop early would let the insert succeed with a branch never read,
+        // so such a plan is not dispatched at all: it is not executed, which is not a success.
+        if matches!(coverage, QueryCoverage::PieceFencedIncrementalDelta { .. })
+            && plan_can_stop_early(&plan)
+        {
+            debug!(
+                "Flow {flow_id} skipped the piece-fenced incremental delta because its plan can stop before every fenced source branch is drained"
+            );
+            self.restore_dirty_windows(dirty_restore);
+            return Ok(None);
+        }
 
-        let extensions = self
-            .build_flow_query_extensions(incremental_safe, coverage.is_incremental_delta())
-            .await?;
+        let extensions = match coverage {
+            // A piece-fenced delta states its own pieces instead of reading the task's
+            // checkpoints or the previous round's deliveries: it neither supplements a piece
+            // from a watermark nor falls back to region-level cursors.
+            QueryCoverage::PieceFencedIncrementalDelta { pieces } => {
+                let Some(extensions) = self.build_piece_fenced_extensions(pieces).await? else {
+                    debug!(
+                        "Flow {flow_id} skipped the piece-fenced incremental delta because its source tables cannot prove an exact sequence-range read"
+                    );
+                    self.restore_dirty_windows(dirty_restore);
+                    return Ok(None);
+                };
+                extensions
+            }
+            _ => {
+                self.build_flow_query_extensions(incremental_safe, coverage.is_incremental_delta())
+                    .await?
+            }
+        };
         // The builder owns capability discovery; an exact fence additionally
         // requires the extensions it actually emitted to scan a sequence range.
         if matches!(coverage, QueryCoverage::FencedIncrementalDelta { .. })
@@ -1417,7 +1527,52 @@ impl BatchingTask {
             }
             .fail();
         }
+        if matches!(coverage, QueryCoverage::PieceFencedIncrementalDelta { .. }) {
+            if !extensions.iter().any(|(key, value)| {
+                *key == FLOW_INCREMENTAL_MODE && *value == FLOW_INCREMENTAL_MODE_PIECE_FENCED
+            }) {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} piece-fenced incremental delta requires {FLOW_INCREMENTAL_MODE}={FLOW_INCREMENTAL_MODE_PIECE_FENCED}"
+                    ),
+                }
+                .fail();
+            }
+            if !extensions
+                .iter()
+                .any(|(key, value)| *key == FLOW_READ_ROW_SEQUENCE && value == "true")
+            {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} piece-fenced incremental delta requires {FLOW_READ_ROW_SEQUENCE}=true"
+                    ),
+                }
+                .fail();
+            }
+            if !extensions.iter().any(|(key, _)| *key == FLOW_PIECE_HOLDERS) {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} piece-fenced incremental delta requires {FLOW_PIECE_HOLDERS}"
+                    ),
+                }
+                .fail();
+            }
+        }
         let frontend_extensions = self.frontend_extensions();
+        // The scheduled-time extension travels beside the flow extensions; one that names a
+        // key they already state would shadow the fence itself.
+        if let Some(key) = extensions
+            .iter()
+            .find(|(emitted, _)| frontend_extensions.contains_key(*emitted))
+            .map(|(emitted, _)| *emitted)
+        {
+            return InvalidQuerySnafu {
+                reason: format!(
+                    "Flow {flow_id} cannot override the reserved extension {key} from its query context"
+                ),
+            }
+            .fail();
+        }
         let extension_refs = extensions
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
@@ -1570,7 +1725,7 @@ impl BatchingTask {
                 debug!(
                     "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
                     elapsed,
-                    res.region_watermark_map()
+                    res.holder_watermark_map()
                 );
                 METRIC_FLOW_ROWS
                     .with_label_values(&[format!("{}-out-batching", flow_id).as_str()])

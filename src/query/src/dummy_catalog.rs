@@ -422,6 +422,9 @@ struct FlowScanDecision {
     /// The cursor pieces of every creator region, keyed by the region that allocated the
     /// numbers. Only a physical row-sequence read carries them.
     creator_cursor_shards: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
+    /// Whether this scan is fenced to exactly the pieces it carries and must prove which of
+    /// them it read to the end.
+    piece_fenced: bool,
 }
 
 impl FlowScanDecision {
@@ -435,6 +438,7 @@ impl FlowScanDecision {
             exact_sequence_range: false,
             read_row_sequence: false,
             creator_cursor_shards: None,
+            piece_fenced: false,
         }
     }
 }
@@ -452,6 +456,7 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
             exact_sequence_range: false,
             read_row_sequence: false,
             creator_cursor_shards: None,
+            piece_fenced: false,
         });
     };
 
@@ -499,12 +504,6 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
     let skip_sst_files = apply_incremental
         && memtable_min_sequence.is_some()
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::MemtableOnly);
-
-    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
-    // carries row sequences, so it must not opt into a physical-sequence read.
-    let read_row_sequence = apply_incremental
-        && flow_extensions.read_row_sequence
-        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
 
     // A payload that states its cursors piece by piece states expressions and upper bounds a
     // request built from region-level numbers cannot carry. Refuse it rather than read it
@@ -564,6 +563,7 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         } else {
             flow_extensions.holder_cursor_shards(region_id)
         },
+        piece_fenced,
     })
 }
 
@@ -584,6 +584,7 @@ fn build_scan_request(
         exact_sequence_range: decision.exact_sequence_range,
         read_row_sequence: decision.read_row_sequence,
         creator_cursor_shards: decision.creator_cursor_shards.clone(),
+        piece_fenced: decision.piece_fenced,
         memtable_min_sequence: decision.memtable_min_sequence,
         memtable_max_sequence: decision.memtable_max_sequence,
         ..Default::default()
@@ -780,8 +781,9 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::options::{
-        FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_READ_ROW_SEQUENCE, FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_PIECE_FENCED,
+        FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE, FLOW_PIECE_HOLDERS, FLOW_READ_ROW_SEQUENCE,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
     };
     use datatypes::value::Value;
     use partition::expr::{Operand, col as partition_col};
@@ -1527,8 +1529,8 @@ mod tests {
                 ]
             )])
         );
-        // The request envelope is the least advanced piece, not the cursor of any row.
-        assert_eq!(request.memtable_min_sequence, Some(10));
+        // Each piece carries its own bound, so the request states no region-level floor.
+        assert_eq!(request.memtable_min_sequence, None);
         assert_eq!(request.memtable_max_sequence, Some(60));
     }
 
@@ -1567,9 +1569,10 @@ mod tests {
                     ]
                 ),
             ]),
-            "the holder's snapshot and floor bound only the rows the holder allocated"
+            "the holder's snapshot bounds only the rows the holder allocated, and each piece \
+             states its own floor"
         );
-        assert_eq!(request.memtable_min_sequence, Some(5));
+        assert_eq!(request.memtable_min_sequence, None);
         assert_eq!(request.memtable_max_sequence, Some(100));
     }
 
@@ -1626,7 +1629,7 @@ mod tests {
                 vec![CursorShard::whole_domain(region_id.as_u64(), 10)]
             )])
         );
-        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert_eq!(request.memtable_min_sequence, None);
         assert_eq!(request.memtable_max_sequence, Some(42));
         assert_eq!(request.sst_min_sequence, None);
     }
@@ -1683,7 +1686,7 @@ mod tests {
         assert!(request.read_row_sequence);
         assert!(request.snapshot_on_scan);
         assert_eq!(request.memtable_max_sequence, None);
-        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert_eq!(request.memtable_min_sequence, None);
         assert!(!request.skip_sst_files);
     }
 

@@ -30,7 +30,7 @@ use common_error::status_code::StatusCode;
 use common_meta::ddl::create_flow::FLOW_MAX_MEMORY_OPTION_KEY;
 use common_query::Output;
 use common_recordbatch::RecordBatch;
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
 use common_time::{TimeToLive, Timestamp};
 use datatypes::data_type::ConcreteDataType as CDT;
 use datatypes::schema::{ColumnSchema, Schema};
@@ -41,8 +41,8 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_ID, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE,
-    FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY, FLOW_MAX_MEMORY_BYTES, FLOW_SCHEDULED_TIME_MILLIS,
-    FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY, FLOW_MAX_MEMORY_BYTES, FLOW_READ_ROW_SEQUENCE,
+    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
@@ -1514,11 +1514,13 @@ fn recovery_stream_output(
         schema: recovery_timestamp_schema(),
         batches,
         metrics: watermarks.map(|watermarks| RecordBatchMetrics {
-            region_watermarks: watermarks
+            piece_watermarks: watermarks
                 .into_iter()
-                .map(|(region_id, watermark)| RegionWatermarkEntry {
-                    region_id,
-                    watermark,
+                .map(|(region_id, watermark)| PieceWatermark {
+                    scanned_region: region_id,
+                    creator: region_id,
+                    partition_expr: None,
+                    seq_h: watermark.unwrap_or(0),
                 })
                 .collect(),
             ..Default::default()
@@ -1949,16 +1951,42 @@ fn test_scheduled_loop_arithmetic_near_i64_boundary() {
     assert!(sleep_delta_secs(100, 200).is_err());
 }
 
+/// One round's terminal metrics as a frontend that states its plan sends them: the regions the
+/// plan asked for a scan of, and what each region that reported delivered of its own numbering.
+fn output_with_plan_regions(
+    plan_regions: Vec<u64>,
+    watermarks: impl IntoIterator<Item = (u64, u64)>,
+) -> OutputWithMetrics {
+    let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
+    result.metrics.update(Some(RecordBatchMetrics {
+        piece_watermarks: watermarks
+            .into_iter()
+            .map(|(region_id, seq_h)| PieceWatermark {
+                scanned_region: region_id,
+                creator: region_id,
+                partition_expr: None,
+                seq_h,
+            })
+            .collect(),
+        scanned_regions: Some(plan_regions),
+        ..Default::default()
+    }));
+    result.metrics.mark_ready();
+    result
+}
+
 fn output_with_region_watermarks(
     watermarks: impl IntoIterator<Item = (u64, Option<u64>)>,
 ) -> OutputWithMetrics {
     let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
     result.metrics.update(Some(RecordBatchMetrics {
-        region_watermarks: watermarks
+        piece_watermarks: watermarks
             .into_iter()
-            .map(|(region_id, watermark)| RegionWatermarkEntry {
-                region_id,
-                watermark,
+            .map(|(region_id, watermark)| PieceWatermark {
+                scanned_region: region_id,
+                creator: region_id,
+                partition_expr: None,
+                seq_h: watermark.unwrap_or(0),
             })
             .collect(),
         ..Default::default()
@@ -2366,6 +2394,97 @@ fn test_apply_query_result_to_state_advances_full_snapshot_to_incremental() {
     );
 }
 
+/// The round this check exists for: the plan read regions 1 and 2, region 1 reported its own
+/// delivery up to 10, and region 2 reported nothing at all because its datanode answers in the
+/// pre-upgrade shape. The plan's region set is what keeps region 2 visible, so the round falls
+/// back to a full snapshot instead of advancing a checkpoint past a region it never heard from.
+#[test]
+fn test_apply_query_result_to_state_refuses_a_planned_region_that_reported_nothing() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 10_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::UnfilteredFull,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::FallbackToFullSnapshot {
+            previous_mode: CheckpointMode::FullSnapshot,
+            reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
+    assert!(state.checkpoints().is_empty());
+}
+
+/// The same round in incremental mode: the region that reported is not older than its stored
+/// checkpoint, yet the region that never reported keeps the advance from happening.
+#[test]
+fn test_apply_query_result_to_state_refuses_a_planned_region_that_reported_nothing_incrementally() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    state.advance_checkpoints(HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]));
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 11_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::IncrementalDelta,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::FallbackToFullSnapshot {
+            previous_mode: CheckpointMode::Incremental,
+            reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
+    assert_eq!(
+        state.checkpoints(),
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
+        "an incomplete round advances no checkpoint"
+    );
+}
+
+/// Every region the plan read reported, so the round is complete and does advance.
+#[test]
+fn test_apply_query_result_to_state_advances_when_every_planned_region_reports() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 10_u64), (2_u64, 20_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::UnfilteredFull,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::AdvancedFromFullSnapshot {
+            participating_regions: 2,
+            watermarks: 2,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+    assert_eq!(
+        state.checkpoints(),
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)])
+    );
+}
+
 #[test]
 fn test_apply_query_result_to_state_stays_full_snapshot_when_incremental_disabled() {
     let query_ctx = QueryContext::arc();
@@ -2405,6 +2524,9 @@ fn test_apply_query_result_to_state_rejects_unproved_watermark() {
     let query_ctx = QueryContext::arc();
     let (_tx, rx) = tokio::sync::oneshot::channel();
     let mut state = TaskState::new(query_ctx, rx);
+    // A holder that delivered nothing states zero: below any committed cursor, so the
+    // round cannot advance past it and the next round reads it from the bottom again.
+    // Repeating a region is bounded; a full-snapshot fallback is not.
     let result = output_with_region_watermarks([(1_u64, Some(10_u64)), (2_u64, None)]);
 
     let decision = BatchingTask::apply_query_result_to_state(
@@ -2414,15 +2536,15 @@ fn test_apply_query_result_to_state_rejects_unproved_watermark() {
         &QueryCoverage::UnfilteredFull,
     );
 
-    assert_eq!(
+    assert_ne!(
         decision,
         FlowCheckpointDecision::FallbackToFullSnapshot {
             previous_mode: CheckpointMode::FullSnapshot,
             reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
-        }
+        },
+        "an unreported holder must not cost a full recompute"
     );
-    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
-    assert!(state.checkpoints().is_empty());
+    assert_eq!(state.checkpoints().get(&2), Some(&0));
 }
 
 #[test]

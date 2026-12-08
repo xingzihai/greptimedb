@@ -475,19 +475,15 @@ async fn test_flush_and_compaction_row_sequence_provenance(#[case] preserve_row_
             .iter()
             .all(|file| file.meta_ref().has_original_row_sequences() == preserve_row_sequence)
     );
-    // The published flush output states what the encoder did to the column: a uniform
-    // stamped sequence is a substitution covering every row, and a kept number is the
-    // allocator's own.
+    // Flush preserves A1's provenance: original row numbers are affirmative only when
+    // the encoder kept them. A stamped flush has no Original proof; routed compaction,
+    // not an ordinary flush of this region's own rows, is what states SubstitutedUpTo.
     for file in &flushed {
         let meta = file.meta_ref();
-        match meta.physical_row_sequence_proof() {
-            Some(RowSequenceProvenance::Original) => assert!(preserve_row_sequence),
-            Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => {
-                assert!(!preserve_row_sequence);
-                assert_eq!(meta.sequence.map(|sequence| sequence.get()), Some(cut));
-            }
-            None => panic!("a flushed Parquet file states what its encoder did to the column"),
-        }
+        assert_eq!(
+            preserve_row_sequence.then_some(RowSequenceProvenance::Original),
+            meta.physical_row_sequence_proof()
+        );
     }
 
     engine
@@ -4620,6 +4616,10 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     assert_eq!(
         (0..20).map(|ts| ts * 1000).collect::<Vec<_>>(),
         sorted_scan_timestamps(&engine, region_id).await
+    );
+    engine.stop().await.unwrap();
+}
+
 /// A region compaction that rolls one output over into several physical SSTs states the bound of
 /// its inputs on every object it wrote: the merge cannot attribute an object's rows to the input
 /// they came from, so one substituted input bounds the whole output, and an exact read refuses it
@@ -4926,4 +4926,152 @@ async fn test_compaction_writes_the_substituted_cut_into_file_meta() {
         "the written file meta of the compaction output carries the bound it inherited"
     );
     engine.stop().await.unwrap();
+}
+
+/// The whole chain that states a substituted bound: a repartition publishes a foreign file into
+/// the target through an internal import, an ordinary compaction of the target merges it, and a
+/// second compaction of the objects that merge wrote inherits the bound instead of dropping it.
+///
+/// The bound is the barrier the import admitted the file at: the rows of another region's file are
+/// written into the target's numbering with that one number, so every object of a merge that
+/// contributes them may carry it. The second hop proves the statement travels with the metadata of
+/// an object the target itself wrote, which is what an exact read of it then refuses.
+#[tokio::test]
+async fn test_compaction_states_the_bound_of_an_adopted_file_and_inherits_it() {
+    use crate::manifest::action::RegionEdit;
+    use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let target = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+    // One window holds every row of this test, so a strict window compaction merges the whole
+    // region instead of picking one window of it.
+    let create_request = || {
+        CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("preserve_row_sequence", "true")
+            .insert_option("compaction.type", "twcs")
+            .insert_option("compaction.twcs.time_window", "1h")
+            .build()
+    };
+
+    let creator_request = create_request();
+    let columns = crate::test_util::rows_schema(&creator_request);
+    engine
+        .handle_request(creator, RegionRequest::Create(creator_request))
+        .await
+        .unwrap();
+    put_and_flush(&engine, creator, &columns, 0..10).await;
+    let creator_file = {
+        let region = engine.get_region(creator).unwrap();
+        let version = region.version();
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .next()
+            .expect("the creator's flush wrote one file")
+            .meta_ref()
+            .clone()
+    };
+
+    engine
+        .handle_request(target, RegionRequest::Create(create_request()))
+        .await
+        .unwrap();
+    put_and_flush(&engine, target, &columns, 10..20).await;
+
+    // The repartition publishes the creator's file into the target through the internal import
+    // lane: the bytes stay creator-owned and the target admits the handle at its own barrier.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut edit = RegionEditRequest::new(
+        target,
+        RegionEdit {
+            files_to_add: vec![creator_file],
+            ..Default::default()
+        },
+        false,
+        tx,
+    );
+    edit.kind = RegionEditKind::Import { external: false };
+    engine
+        .inner
+        .workers
+        .submit_to_worker(target, WorkerRequest::EditRegion(edit))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+
+    let adopted = {
+        let region = engine.get_region(target).unwrap();
+        let version = region.version();
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .map(|file| file.meta_ref().clone())
+            .find(|file| file.region_id == creator)
+            .expect("the target holds the file it adopted")
+    };
+    let barrier = adopted
+        .sequence
+        .expect("an import admits the file at the target's own barrier")
+        .get();
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        adopted.row_sequence_provenance,
+        "the internal import keeps the proof the creator's flush stated"
+    );
+
+    // The first hop: an ordinary strict-window compaction merges the adopted file.
+    engine
+        .handle_request(target, strict_window_request(3600, None))
+        .await
+        .unwrap();
+    let outputs = target_files(&engine, target);
+    assert_eq!(1, outputs.len(), "the strict window merges both files");
+    assert_eq!(
+        Some(RowSequenceProvenance::SubstitutedUpTo { cut: barrier }),
+        outputs[0].physical_row_sequence_proof(),
+        "a merge that contributes an adopted file states the barrier it was admitted at, which is \
+         the number its rows were written with"
+    );
+
+    // The second hop: every input is an object the target wrote itself, one of them carrying the
+    // bound of the first hop. The merge inherits it rather than proving itself original.
+    put_and_flush(&engine, target, &columns, 20..30).await;
+    engine
+        .handle_request(target, strict_window_request(3600, None))
+        .await
+        .unwrap();
+    let outputs = target_files(&engine, target);
+    assert_eq!(1, outputs.len(), "the strict window merges both outputs");
+    assert_eq!(
+        Some(RowSequenceProvenance::SubstitutedUpTo { cut: barrier }),
+        outputs[0].physical_row_sequence_proof(),
+        "a compaction of the target's own objects keeps the widest bound its inputs carry"
+    );
+    engine.stop().await.unwrap();
+}
+
+/// The metadata of every file `region` holds.
+fn target_files(engine: &MitoEngine, region: RegionId) -> Vec<crate::sst::file::FileMeta> {
+    let region = engine.get_region(region).unwrap();
+    let version = region.version();
+    version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .map(|file| file.meta_ref().clone())
+        .collect()
 }

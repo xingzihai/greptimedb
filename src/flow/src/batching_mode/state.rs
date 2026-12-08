@@ -304,6 +304,9 @@ impl TaskState {
 
     /// Returns true only when the query result's participating regions and
     /// terminal watermarks exactly match the fenced repair's frozen high `H`.
+    ///
+    /// `participating_regions` is the plan's own set, so a region the fence covers that reported
+    /// no watermark fails the match as an incomplete chunk.
     pub fn fenced_repair_watermarks_match_high(
         &self,
         participating_regions: &BTreeSet<u64>,
@@ -332,8 +335,14 @@ impl TaskState {
             .is_some_and(|repair| repair.pending_windows.is_empty())
     }
 
-    /// Full-snapshot checkpoint advances require a watermark for every region
-    /// that participated in the query.
+    /// Full-snapshot checkpoint advances require a watermark for every region the query's plan
+    /// read, and a watermark for no other region.
+    ///
+    /// `participating_regions` is the plan's own set (`OutputMetrics::participating_regions`), not
+    /// the set of regions that reported a watermark. The two sides are then stated by different
+    /// parties: a region the plan read whose branch reported nothing stays in the set, its absence
+    /// from `watermark_map` shows up here as an incomplete round, and a round that reported only
+    /// some of its regions no longer compares equal to itself.
     pub fn can_advance_full_snapshot_checkpoints(
         &self,
         participating_regions: &BTreeSet<u64>,
@@ -346,8 +355,13 @@ impl TaskState {
                 .all(|region_id| watermark_map.contains_key(region_id))
     }
 
-    /// Incremental advances are limited to participating regions whose returned
-    /// watermark is not older than the stored checkpoint.
+    /// Incremental advances are limited to the regions the query's plan read: every one of them
+    /// must have a stored checkpoint and a returned watermark that is not older than it, and the
+    /// watermarks must come from exactly those regions.
+    ///
+    /// As with [`Self::can_advance_full_snapshot_checkpoints`], `participating_regions` is the
+    /// plan's own set: a region the plan read that reported no watermark fails here rather than
+    /// shrinking the set to match the reports.
     pub fn can_advance_incremental_checkpoints_with_participation(
         &self,
         participating_regions: &BTreeSet<u64>,
@@ -1552,6 +1566,36 @@ mod test {
             &BTreeSet::from([1_u64, 2_u64]),
             &HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
         ));
+    }
+
+    /// The reproduction this check exists for: the plan read two regions, one of them reported a
+    /// watermark at 10 and the other reported nothing at all because its datanode answered in the
+    /// pre-upgrade shape. Both advances refuse the round, so the flow falls back to a full
+    /// snapshot instead of advancing past a region it never heard from.
+    #[test]
+    fn test_checkpoint_advancement_refuses_a_planned_region_that_reported_nothing() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+        state.advance_checkpoints(HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]));
+
+        let planned = BTreeSet::from([1_u64, 2_u64]);
+        let reported_by_one = HashMap::from([(1_u64, 10_u64)]);
+
+        assert!(!state.can_advance_full_snapshot_checkpoints(&planned, &reported_by_one));
+        assert!(!state.can_advance_incremental_checkpoints_with_participation(
+            &planned,
+            &reported_by_one,
+        ));
+
+        let reported_by_both = HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]);
+        assert!(state.can_advance_full_snapshot_checkpoints(&planned, &reported_by_both));
+        assert!(
+            state.can_advance_incremental_checkpoints_with_participation(
+                &planned,
+                &reported_by_both
+            )
+        );
     }
 
     #[test]

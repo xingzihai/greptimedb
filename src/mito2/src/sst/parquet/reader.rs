@@ -62,7 +62,7 @@ use crate::error::{
     SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
-use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows};
+use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows, agreed_piece_rows_or_refuse};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -231,6 +231,10 @@ pub struct ParquetReaderBuilder {
     /// sequence lies in the range of the piece its values fall into
     /// (`PartitionFilterContext::creator_slices`).
     creator_slice_cursors: Option<Arc<Vec<CursorShard>>>,
+    /// Whether the scan is fenced to those pieces
+    /// ([`ScanRequest::piece_fenced`]): every row it reads must belong to one of them, so a row
+    /// no piece selects fails the read instead of taking the range the candidates agree on.
+    piece_fenced: bool,
     /// Mode to pre-filter columns.
     pre_filter_mode: PreFilterMode,
     /// Whether to run the reduced-column predicate prefilter pass.
@@ -278,6 +282,7 @@ impl ParquetReaderBuilder {
             compaction: false,
             read_row_sequence: false,
             creator_slice_cursors: None,
+            piece_fenced: false,
             pre_filter_mode: PreFilterMode::All,
             enable_predicate_prefilter: true,
             postpone_time_index_filter: false,
@@ -389,6 +394,17 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn creator_slice_cursors(mut self, cursors: Option<Arc<Vec<CursorShard>>>) -> Self {
         self.creator_slice_cursors = cursors;
+        self
+    }
+
+    /// Sets whether the scan is fenced to its candidate pieces.
+    ///
+    /// A fenced read states every piece it was asked for, so a row no piece expression selects has
+    /// no piece to belong to: the read fails it rather than crediting it to the range the
+    /// candidates agree on, which is what the memtable side does for the same row.
+    #[must_use]
+    pub(crate) fn piece_fenced(mut self, piece_fenced: bool) -> Self {
+        self.piece_fenced = piece_fenced;
         self
     }
 
@@ -819,11 +835,6 @@ impl ParquetReaderBuilder {
                 piece_exprs.clear();
                 piece_exprs.extend(agreed.map(|range| (None, range)));
                 break;
-                // An identity that names no expression selects the whole value domain, exactly
-                // as an absent one does: the piece takes part in the per-row rule as a filter of
-                // its own instead of collapsing the candidates into a piece they did not state.
-                piece_exprs.push((None, cursor.rows_owed()));
-                continue;
             };
             expr.collect_column_names(&mut referenced_columns);
             piece_exprs.push((Some(expr), cursor.rows_owed()));
@@ -880,6 +891,7 @@ impl ParquetReaderBuilder {
             partition_schema,
             creator_slices,
             fallback_range,
+            piece_fenced: self.piece_fenced,
         }))
     }
 
@@ -3049,8 +3061,6 @@ mod tests {
         let expected = Arc::new(expected);
 
         for (cursors, expected_rows) in [
-            (vec![CursorShard::whole_domain(0)], 5),
-            (vec![CursorShard::new(Some(String::new()), 0)], 5),
             (vec![CursorShard::whole_domain(0, 0)], 5),
             (vec![CursorShard::new(0, Some(String::new()), 0)], 5),
         ] {

@@ -12,30 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common_error::ext::BoxedError;
+use common_recordbatch::adapter::PieceWatermark;
 use common_telemetry::debug;
 use common_telemetry::tracing::warn;
 use datafusion_expr::{DmlStatement, LogicalPlan};
 use query::QueryEngineRef;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
-    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE, FLOW_SINK_TABLE_ID,
+    FLOW_INCREMENTAL_MODE_PIECE_FENCED, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE, FLOW_PIECE_HOLDERS,
+    FLOW_READ_ROW_SEQUENCE, FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, PieceRef,
+    incremental_after_shards_payload,
 };
 use snafu::ResultExt;
 use store_api::mito_engine_options::PRESERVE_ROW_SEQUENCE;
+use store_api::storage::CursorShard;
 use table::metadata::TableId;
 
 use crate::Error;
 use crate::batching_mode::state::CheckpointMode;
 use crate::batching_mode::table_creator::QueryType;
-use crate::batching_mode::task::BatchingTask;
+use crate::batching_mode::task::{BatchingTask, FencedPiece};
 use crate::batching_mode::utils::{
     analyze_incremental_aggregate_plan, get_table_info_df_schema,
     rewrite_incremental_aggregate_with_sink_merge,
 };
-use crate::error::{ExternalSnafu, UnexpectedSnafu};
+use crate::error::{ExternalSnafu, InvalidQuerySnafu, UnexpectedSnafu};
 
 impl BatchingTask {
     async fn sink_table_id(&self) -> Result<TableId, Error> {
@@ -265,7 +270,7 @@ impl BatchingTask {
     ) -> Result<Vec<(&'static str, String)>, Error> {
         let mut extensions = vec![("flow.return_region_seq", "true".to_string())];
 
-        let incremental_checkpoints_json = {
+        let incremental_checkpoints = {
             let state = self.state.read().unwrap();
             if incremental_safe
                 && can_advance_checkpoints
@@ -273,18 +278,13 @@ impl BatchingTask {
                 && state.checkpoint_mode() == CheckpointMode::Incremental
                 && !state.checkpoints().is_empty()
             {
-                Some(serde_json::to_string(state.checkpoints()).map_err(|err| {
-                    UnexpectedSnafu {
-                        reason: format!("Failed to serialize checkpoint map: {err}"),
-                    }
-                    .build()
-                })?)
+                Some(state.checkpoints().clone())
             } else {
                 None
             }
         };
 
-        if let Some(checkpoints_json) = incremental_checkpoints_json {
+        if let Some(checkpoints) = incremental_checkpoints {
             // Select `sequence_range` only when every append-only source table
             // proves the `preserve_row_sequence` capability; otherwise retain
             // the historical `memtable_only` mode. The `sequence_range` scan
