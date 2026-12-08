@@ -10554,7 +10554,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.2.0"
-source = "git+https://github.com/GreptimeTeam/arrow-rs.git?rev=97a2a3daa0cc885ac5c1503e471d63f388f73610#97a2a3daa0cc885ac5c1503e471d63f388f73610"
+source = "git+https://github.com/GreptimeTeam/arrow-rs.git?rev=693ec429af4606ce8edef6b1b164d3dde239f2c4#693ec429af4606ce8edef6b1b164d3dde239f2c4"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array 59.2.0",

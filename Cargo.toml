@@ -393,7 +393,7 @@ rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 
 [patch.crates-io]
 # Preserve dictionary values across batches for dictionary-aware aggregation.
-parquet = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "97a2a3daa0cc885ac5c1503e471d63f388f73610" }
+parquet = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "693ec429af4606ce8edef6b1b164d3dde239f2c4" }
 # Temporary: raft-engine 0.4.2 hard-depends on protobuf 2 (RUSTSEC-2024-0437, no patched 2.x)
 # and pins prometheus 0.13. The GreptimeTeam fork (branch v0.4.2-prost-0.14, tag 0.4.2 plus one
 # commit) switches its entry/message bound to prost and bumps prometheus to 0.14. Remove once
