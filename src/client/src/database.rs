@@ -45,7 +45,7 @@ use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
 };
 use common_query::Output;
-use common_recordbatch::adapter::RecordBatchMetrics;
+use common_recordbatch::adapter::{PieceRelation, PieceWatermark, RecordBatchMetrics};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, RecordBatchStreamWrapper};
 use common_telemetry::tracing::Span;
@@ -181,13 +181,60 @@ impl OutputMetrics {
 
     /// Returns proved per-region watermarks.
     ///
-    /// Entries whose watermark is `None` are intentionally omitted because they
-    /// represent participating regions whose terminal sequence bound was not
-    /// provable.
-    pub fn region_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
-        Some(
-            self.get()?
-                .region_watermarks
+    /// An entry's `creator` is the region that allocated the delivered rows' sequences, which
+    /// differs from `scanned_region` after a split or merge moved a file.
+    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
+        Some(self.get()?.piece_watermarks)
+    }
+
+    /// Returns which creator's value domains each scanned region found it holds, from the
+    /// terminal metrics.
+    ///
+    /// These are not boundaries: a relation names no sequence, so nothing may advance a cursor by
+    /// it. A round states them instead of reading when the pieces it was dispatched for are not
+    /// the data its files have, which is how a consumer learns that the map it dispatched from is
+    /// stale without falling back to a full snapshot.
+    pub fn piece_relations(&self) -> Option<Vec<PieceRelation>> {
+        Some(self.get()?.piece_relations)
+    }
+
+    /// Returns the terminal sequence bound of each scanned region.
+    ///
+    /// A holder's bound is the one its own entry states — `creator == scanned_region`, whatever
+    /// `partition_expr` the holder is held in — never a piece of another creator: a foreign
+    /// `seq_h` is in the numbering of the region that allocated it, and folding it in would drag
+    /// the holder's bound down. Two own entries state delivery of the same numbering up to each
+    /// bound, so the greater is what the holder is known to have read. Foreign pieces stay
+    /// readable through [`Self::piece_watermarks`].
+    pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
+        let mut watermarks = std::collections::HashMap::new();
+        for piece in self.get()?.piece_watermarks {
+            if piece.creator != piece.scanned_region {
+                continue;
+            }
+            watermarks
+                .entry(piece.scanned_region)
+                .and_modify(|seq_h: &mut u64| *seq_h = (*seq_h).max(piece.seq_h))
+                .or_insert(piece.seq_h);
+        }
+        Some(watermarks)
+    }
+
+    /// Returns the regions the query's plan scanned, whatever each of them reported.
+    ///
+    /// The plan states them ([`RecordBatchMetrics::scanned_regions`]), so this set is not the set
+    /// of regions that spoke: a region the plan read but whose branch reported nothing — an older
+    /// datanode in a rolling upgrade answers with region-keyed watermarks that carry no piece —
+    /// stays in it, and a caller comparing it with [`Self::holder_watermark_map`] sees the gap.
+    /// Comparing a reported set with a reported set is what let such a round look complete.
+    ///
+    /// A frontend that predates that field states nothing about its plan, so for it the regions
+    /// that reported are all there is; the returned set falls back to exactly that, which is what
+    /// callers saw before the plan-level statement existed.
+    pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        let metrics = self.get()?;
+        Some(match metrics.scanned_regions {
+            Some(scanned_regions) => scanned_regions
                 .into_iter()
                 .filter_map(|entry| entry.watermark.map(|seq| (entry.region_id, seq)))
                 .collect::<std::collections::HashMap<_, _>>(),
@@ -238,7 +285,21 @@ impl OutputWithMetrics {
         self.metrics.region_watermark_map()
     }
 
-    /// Returns all regions participating in terminal metric collection.
+    /// Returns which creator's domains each scanned region found it holds, from the terminal
+    /// metrics.
+    ///
+    /// A relation states no boundary, so it never advances a cursor; it replaces the map a round
+    /// was dispatched from instead.
+    pub fn piece_relations(&self) -> Option<Vec<PieceRelation>> {
+        self.metrics.piece_relations()
+    }
+
+    /// Returns the terminal sequence bound of each scanned region from the terminal metrics.
+    pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
+        self.metrics.holder_watermark_map()
+    }
+
+    /// Returns the regions the query's plan scanned, from the terminal metrics.
     pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
         self.metrics.participating_regions()
     }

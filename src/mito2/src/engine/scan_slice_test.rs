@@ -570,6 +570,54 @@ async fn test_piece_scan_reports_the_boundary_the_region_committed() {
     );
 }
 
+/// A piece of this region's own numbering that states an upper bound is read and stated at exactly
+/// that bound: the round signs the fence it was given, never a narrower figure taken from what the
+/// region had committed when it was read.
+#[tokio::test]
+async fn test_piece_scan_states_an_own_bound_as_it_was_given() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_states_given_bound").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 1..=3, timestamped 0..=2000.
+            rows: test_util::build_rows_for_key("1", 0, 3, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    assert_eq!(
+        3,
+        committed_sequence(&engine, region),
+        "the region has committed three numbers"
+    );
+
+    // The piece is given the bound 10, far above anything the region has written.
+    let request = piece_scan(region, vec![whole_domain_shard(0).with_until(10)], 0, 20);
+    assert_eq!(
+        vec![(0, 1), (1000, 2), (2000, 3)],
+        scan_row_sequences(&engine, region, request.clone()).await,
+        "the round reads every row the region holds"
+    );
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 10,
+        }],
+        scan_piece_watermarks(&engine, region, request).await,
+        "an own piece states back the bound it was given, not the 3 the region had committed: \
+         capping it would shorten the range the caller fenced"
+    );
+}
+
 /// A memtable holds rows the region itself allocated, so a round that read 1..=5 from a flushed
 /// file and 6..=10 from the memtable reports the same boundary as one that read only files: both
 /// are the region's own numbering, and the figure is what it committed, not what either source
@@ -1184,6 +1232,73 @@ async fn test_piece_scan_keeps_each_own_piece_cursor_across_rounds() {
         ],
         scan_piece_watermarks(&engine, region, second).await,
         "the round names the pieces it dispatched again, each at the boundary it was read to"
+    );
+}
+
+/// A memtable holds the rows of every piece of this region's own numbering at once, and one
+/// region-level floor cannot bound them separately: each requested piece keeps the rows above its
+/// own cursor and drops the ones it has already consumed, so the least advanced piece's floor never
+/// delivers the rows a more advanced piece consumed.
+#[tokio::test]
+async fn test_piece_scan_keeps_each_own_piece_cursor_of_a_memtable() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_own_memtable_pieces").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
+    // Rows numbered 1..=5, all inside `[0, 5)`, and 6..=10, all inside `[5, 9)`, none flushed.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("6", 5, 10, 0),
+        },
+    )
+    .await;
+
+    let round = |left_seq: u64, right_seq: u64| {
+        piece_scan(
+            region,
+            vec![
+                piece_shard(Some(left.clone()), left_seq),
+                piece_shard(Some(right.clone()), right_seq),
+            ],
+            0,
+            20,
+        )
+    };
+
+    assert_eq!(
+        vec![
+            (3000, 4),
+            (4000, 5),
+            (6000, 7),
+            (7000, 8),
+            (8000, 9),
+            (9000, 10)
+        ],
+        scan_row_sequences(&engine, region, round(3, 6)).await,
+        "the left piece delivers 4 and 5, the right one 7..=10, and the least advanced piece's \
+         floor delivers neither the row at 6 the right piece consumed nor any row twice"
+    );
+
+    assert_eq!(
+        vec![(5000, 6), (6000, 7), (7000, 8), (8000, 9), (9000, 10)],
+        scan_row_sequences(&engine, region, round(5, 2)).await,
+        "with the other pieces' cursors exchanged the same memtable delivers only the rows the \
+         right piece still owes, not the rows of the piece that consumed them"
     );
 }
 
@@ -2378,8 +2493,8 @@ async fn test_piece_scan_refuses_an_own_bound_below_its_cursor() {
 }
 
 /// A full round names the pieces it dispatches and reads every row its filters select, including
-/// the rows below a piece's cursor: the report states each piece at the boundary the round was
-/// given, capped by the snapshot, which is what the read completed them at.
+/// the rows below a piece's cursor: the report states each piece at the bound it was given, never
+/// at a narrower figure taken from what the region had committed when it was read.
 #[tokio::test]
 async fn test_full_round_reads_rows_below_a_piece_cursor() {
     let mut env = TestEnv::with_prefix("test_full_round_below_cursor").await;
@@ -2425,27 +2540,27 @@ async fn test_full_round_reads_rows_below_a_piece_cursor() {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(left),
-                seq_h: 6,
+                seq_h: 9,
             },
             PieceWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(right),
-                seq_h: 6,
+                seq_h: 9,
             },
         ],
         scan_piece_watermarks(&engine, region, request).await,
-        "both pieces state the bound the round dispatched them at, capped by the snapshot it was \
-         given, whether or not a row below it was returned"
+        "both pieces state the bound the round dispatched them at, whether or not a row below it \
+         was returned: a stated bound is never rewritten to a narrower one"
     );
 }
 
-/// A round names every piece of a creator that retired here, and states every one of them: a piece
-/// whose file proves less than the cursor the caller gave is restated at that cursor rather than
-/// left out, and a piece whose file proves more is stated at what it proves. The report is the
-/// whole map a consumer rebuilds, so a piece left out of it is a piece the rebuild drops.
+/// A round names every piece of a creator that retired here, and states every one of them at the
+/// boundary its file proves: a piece the caller already consumed past that boundary is stated at
+/// the file's own figure, not lifted to the cursor the caller gave, because the report states what
+/// the round read rather than what the caller had read before it.
 #[tokio::test]
-async fn test_full_round_restates_each_piece_of_a_retired_creator() {
+async fn test_full_round_states_each_piece_of_a_retired_creator_at_its_file() {
     let mut env = TestEnv::with_prefix("test_full_round_retired_creator").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let holder = RegionId::new(1, 1);
@@ -2504,18 +2619,18 @@ async fn test_full_round_restates_each_piece_of_a_retired_creator() {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left.clone()),
-                seq_h: 10,
+                seq_h: 6,
             },
             PieceWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(right.clone()),
-                seq_h: 10,
+                seq_h: 6,
             },
         ],
         pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
-        "a bound below the cursor of its piece advances nothing and still states the piece at the \
-         cursor the caller gave"
+        "a piece is stated at the boundary its file proves, never lifted to the cursor the caller \
+         gave: the cursor says what was consumed before, not what this round read"
     );
 
     // Both pieces were consumed up to 3, below what the file states.
@@ -2602,10 +2717,11 @@ async fn test_full_round_states_no_piece_of_a_creator_it_holds_nothing_of() {
 
 /// A region that holds a file of another creator states a piece of it only from what the round
 /// read: when the round's filters prune every row group of that file away, no footer proves the
-/// boundary its rows sit below, so the piece is restated at the cursor the caller gave instead of
-/// advanced to a figure nobody read.
+/// boundary its rows sit below, so the piece is left out of the report. The cursor the caller gave
+/// is what it had consumed before the round, never what the round read, so it is no substitute for
+/// the missing proof.
 #[tokio::test]
-async fn test_full_round_restates_a_piece_it_read_no_footer_for() {
+async fn test_full_round_states_no_piece_it_read_no_footer_for() {
     let mut env = TestEnv::with_prefix("test_full_round_unread_footer").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let holder = RegionId::new(1, 1);
@@ -2680,24 +2796,18 @@ async fn test_full_round_restates_a_piece_it_read_no_footer_for() {
             .is_empty(),
         "the predicate selects no row of the file"
     );
+    let report = scan_piece_watermarks(&engine, holder, request).await;
     assert_eq!(
-        vec![
-            PieceWatermark {
-                scanned_region: holder.as_u64(),
-                creator: creator.as_u64(),
-                partition_expr: Some(left),
-                seq_h: 3,
-            },
-            PieceWatermark {
-                scanned_region: holder.as_u64(),
-                creator: creator.as_u64(),
-                partition_expr: Some(right),
-                seq_h: 3,
-            },
-        ],
-        pieces_of(&scan_piece_watermarks(&engine, holder, request).await),
-        "a piece this region holds but proved no boundary for is restated at the cursor it was \
-         given rather than advanced"
+        Vec::<PieceWatermark>::new(),
+        pieces_of(&report),
+        "a piece this region holds but proves no boundary for is not stated at all: stating it at \
+         the cursor it was given would sign the range above that cursor as read"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|watermark| watermark.creator == holder.as_u64()),
+        "the holder still states its own domain, which it read: {report:?}"
     );
 }
 

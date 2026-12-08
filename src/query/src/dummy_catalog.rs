@@ -51,7 +51,7 @@ use table::table::scan::RegionScanExec;
 use crate::error::{GetRegionMetadataSnafu, InvalidQueryContextExtensionSnafu, Result};
 use crate::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-    FLOW_READ_ROW_SEQUENCE, FlowIncrementalMode, FlowQueryExtensions,
+    FLOW_READ_ROW_SEQUENCE, FlowIncrementalMode, FlowQueryExtensions, unstated_holder_shards,
 };
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
@@ -523,6 +523,19 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         .fail();
     }
 
+    // A request that selects holders reads, in each of them, exactly the pieces it planned for
+    // that holder. Reading the whole map would let a holder state a piece it never held as read to
+    // its end, so a source region the selection does not name is refused outright.
+    let piece_fenced = flow_extensions.is_piece_fenced();
+    if piece_fenced {
+        flow_extensions.validate_holder_for_scan(region_id)?;
+    }
+
+    let exact_sequence_range = apply_incremental
+        && flow_extensions
+            .incremental_mode
+            .is_some_and(FlowIncrementalMode::reads_row_sequence);
+
     Ok(FlowScanDecision {
         is_sink_scan: false,
         snapshot_on_scan: memtable_max_sequence.is_none()
@@ -530,16 +543,26 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         memtable_min_sequence,
         memtable_max_sequence,
         skip_sst_files,
-        exact_sequence_range: apply_incremental
-            && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange),
+        exact_sequence_range,
         read_row_sequence,
         // A physical-sequence read is the only read that compares a row of an adopted file
         // against the domain its number came from, so it is the only one that needs the
-        // creator's pieces.
-        creator_cursor_shards: if read_row_sequence {
-            flow_extensions.creator_cursor_shards()
-        } else {
+        // creator's pieces. Every such read takes the pieces the payload files under this
+        // region: a fenced read only the ones its selection plans for it, an ordinary delta
+        // everything the region proved. An exact delta also bounds rows by them, so a region the
+        // payload never carried is read from the beginning: nothing of what it numbered itself
+        // was consumed, and the engine refuses an adopted file whose creator it states no piece
+        // of rather than bounding it by a figure of this region's clock.
+        creator_cursor_shards: if !read_row_sequence {
             None
+        } else if exact_sequence_range && !piece_fenced {
+            Some(
+                flow_extensions
+                    .holder_cursor_shards(region_id)
+                    .unwrap_or_else(|| unstated_holder_shards(region_id)),
+            )
+        } else {
+            flow_extensions.holder_cursor_shards(region_id)
         },
     })
 }
@@ -1243,16 +1266,19 @@ mod tests {
     }
 
     /// A physical piece read of a region the payload never named is the normal state after a
-    /// split: its rows belong to the creators that allocated them, so the read needs no floor of
-    /// its own — the engine supplies the bottom of the sequence space itself.
+    /// split: nothing of what it numbered itself was consumed, so it reads its own whole domain
+    /// from the bottom, and the pieces another holder stated are not its rows to bound. The rows
+    /// of a file it adopted are another region's numbers, and the engine refuses such a file when
+    /// this request states no piece of that creator.
     #[test]
     fn test_scan_request_from_sequence_range_names_an_unseen_region_from_the_bottom() {
         let region_id = test_region_id();
-        let creator_region_id = RegionId::new(region_id.table_id(), 2);
+        let other_holder = RegionId::new(region_id.table_id(), 2);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
-                creator_region_id.as_u64()
+                r#"{{"{}":{{"version":2,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+                other_holder.as_u64(),
+                other_holder.as_u64()
             ),
             &[(region_id, 60)],
         );
@@ -1265,10 +1291,10 @@ mod tests {
         assert_eq!(
             shards_of(&request),
             BTreeMap::from([(
-                creator_region_id.as_u64(),
-                vec![CursorShard::whole_domain(creator_region_id.as_u64(), 10).with_until(20)]
+                region_id.as_u64(),
+                vec![CursorShard::whole_domain(region_id.as_u64(), 0)]
             )]),
-            "the creator's pieces are carried as stated"
+            "the unseen region reads its own whole domain from the bottom"
         );
     }
 
@@ -1312,24 +1338,35 @@ mod tests {
             .unwrap()
     }
 
-    /// A fenced query context: `holder` is planned to read the pieces `pieces` names, each
-    /// stated by the payload with its own bounds.
+    /// A fenced query context: each holder in `planned` reads the pieces it is planned for, and the
+    /// payload files each of them under that holder with its own bounds.
     fn fenced_context(
         planned: &[(RegionId, RegionId, Option<String>)],
         pieces: &[(RegionId, Option<String>, u64, u64)],
     ) -> QueryContext {
-        let mut by_creator: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
-        for (creator, expr, after, until) in pieces {
-            by_creator
-                .entry(creator.as_u64())
+        let mut by_holder: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+        for (holder, creator, expr) in planned {
+            let (_, _, after, until) = pieces
+                .iter()
+                .find(|(stated_creator, stated_expr, _, _)| {
+                    stated_creator == creator && stated_expr == expr
+                })
+                .expect("a planned piece is stated by the payload");
+            by_holder
+                .entry(holder.as_u64())
                 .or_default()
-                .push(serde_json::json!({"expr": expr, "seq": after, "until": until}));
+                .push(serde_json::json!({
+                    "creator": creator.as_u64(),
+                    "expr": expr,
+                    "seq": after,
+                    "until": until,
+                }));
         }
-        let payload = by_creator
+        let payload = by_holder
             .into_iter()
-            .map(|(creator, shards)| {
+            .map(|(holder, shards)| {
                 (
-                    creator.to_string(),
+                    holder.to_string(),
                     serde_json::json!({"version": 2, "shards": shards}),
                 )
             })
@@ -1496,7 +1533,8 @@ mod tests {
     }
 
     /// A creator's bounds state the numbers that creator allocated, so neither the holding
-    /// region's snapshot nor its own floor may cap them.
+    /// region's snapshot nor its own floor may cap them: the holder reads its own numbering and
+    /// the numbering of the region whose file it adopted, each under its own creator.
     #[test]
     fn test_scan_request_from_sequence_range_context_keeps_a_foreign_creator_bounds() {
         let region_id = test_region_id();
@@ -1504,7 +1542,8 @@ mod tests {
         let low = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":5,"until":50}}]}},"{}":{{"version":2,"shards":[{{"expr":{},"seq":2,"until":900}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"creator":{},"expr":null,"seq":5,"until":50}},{{"creator":{},"expr":{},"seq":2,"until":900}}]}}}}"#,
+                region_id.as_u64(),
                 region_id.as_u64(),
                 foreign_region_id.as_u64(),
                 serde_json::to_string(&low).unwrap()
@@ -1532,6 +1571,39 @@ mod tests {
         );
         assert_eq!(request.memtable_min_sequence, Some(5));
         assert_eq!(request.memtable_max_sequence, Some(100));
+    }
+
+    /// A payload files its pieces per holder, so a scan reads the entry of its own region only:
+    /// another holder's pieces bound rows this region never read, and reading them would bound
+    /// another region's rows by a boundary this one never proved.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_reads_only_its_holders_pieces() {
+        let region_id = test_region_id();
+        let other_holder = RegionId::new(region_id.table_id(), 2);
+        let low = slice_expr(0, 50);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":2,"shards":[{{"creator":{},"expr":{},"seq":10,"until":20}}]}},"{}":{{"version":2,"shards":[{{"creator":{},"expr":null,"seq":7,"until":9}}]}}}}"#,
+                region_id.as_u64(),
+                region_id.as_u64(),
+                serde_json::to_string(&low).unwrap(),
+                other_holder.as_u64(),
+                other_holder.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![CursorShard::new(region_id.as_u64(), Some(low), 10).with_until(20)]
+            )]),
+            "a scan reads the pieces the payload files under its own region, and none of another \
+             holder's"
+        );
     }
 
     /// A region stated as one number is its complete value domain, which is what the engine

@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{PieceRelation, PieceWatermark, RecordBatchMetrics};
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use common_telemetry::warn;
 use datafusion::physical_plan::ExecutionPlan;
@@ -241,9 +241,15 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         let mut metrics = self.stream.metrics()?;
-        let region_watermarks = collect_region_watermarks(self.plan.clone());
-        if !region_watermarks.is_empty() {
-            metrics.region_watermarks = region_watermarks;
+        let report = collect_plan_scan_report(self.plan.clone());
+        if !report.piece_watermarks.is_empty() {
+            metrics.piece_watermarks = report.piece_watermarks;
+        }
+        if !report.piece_relations.is_empty() {
+            metrics.piece_relations = report.piece_relations;
+        }
+        if let Some(scanned_regions) = report.scanned_regions {
+            metrics.scanned_regions = Some(scanned_regions);
         }
         Some(metrics)
     }
@@ -285,12 +291,14 @@ pub fn maybe_attach_region_watermark_metrics(
 pub fn terminal_recordbatch_metrics_from_plan(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Option<RecordBatchMetrics> {
-    let region_watermarks = collect_region_watermarks(plan);
-    if region_watermarks.is_empty() {
+    let report = collect_plan_scan_report(plan);
+    if report.piece_watermarks.is_empty() && report.piece_relations.is_empty() {
         None
     } else {
         Some(RecordBatchMetrics {
-            region_watermarks,
+            piece_watermarks: report.piece_watermarks,
+            piece_relations: report.piece_relations,
+            scanned_regions: report.scanned_regions,
             ..Default::default()
         })
     }
@@ -308,86 +316,85 @@ pub fn terminal_recordbatch_metrics_from_plan_if_requested(
     }
 }
 
-fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
-    let mut merged = BTreeMap::<u64, MergeState>::new();
+/// The key of one piece: the region that ran the scan, the region that allocated the delivered
+/// rows' sequences, and the creator-side expression those rows belong to.
+type PieceKey = (u64, u64, Option<String>);
+
+/// What a plan proves about the regions it read, independently of what those regions reported.
+struct PlanScanReport {
+    /// What each region scan delivered, piece by piece, across the plan's merge scans.
+    piece_watermarks: Vec<PieceWatermark>,
+    /// Which creator's domains each region scan found it holds, stated by a scan that refused to
+    /// read because the pieces it was dispatched for are not the data it has.
+    piece_relations: Vec<PieceRelation>,
+    /// The regions the plan asked for a scan of, or `None` when the plan holds no merge scan to
+    /// state them with.
+    scanned_regions: Option<Vec<u64>>,
+}
+
+/// Collects the plan's own statement of the regions it read together with what they delivered.
+///
+/// The two are one walk because they are two views of one plan: `piece_watermarks` comes from what
+/// the branches reported, `scanned_regions` from the regions the merge scans were built over. The
+/// second does not shrink when a branch reports nothing, which is what lets a consumer of the
+/// first see a region that went unstated instead of reading the report as complete.
+fn collect_plan_scan_report(plan: Arc<dyn ExecutionPlan>) -> PlanScanReport {
+    let mut merged = BTreeMap::<PieceKey, BTreeSet<u64>>::new();
+    let mut relations = BTreeSet::<PieceRelation>::new();
+    let mut scanned_regions = BTreeSet::<u64>::new();
+    let mut states_plan = false;
     let mut stack = vec![plan];
 
     while let Some(plan) = stack.pop() {
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
             && !merge_scan.is_flow_sink_scan()
         {
-            merge_merge_scan_region_watermarks(
-                &mut merged,
-                merge_scan
-                    .regions()
-                    .iter()
-                    .map(|region_id| region_id.as_u64()),
-                merge_scan.sub_stage_metrics(),
-            );
+            states_plan = true;
+            scanned_regions.extend(merge_scan.regions().iter().map(|region| region.as_u64()));
+            let states = merge_scan.sub_stage_metrics();
+            merge_merge_scan_piece_watermarks(&mut merged, states.clone());
+            merge_merge_scan_piece_relations(&mut relations, states);
         }
         stack.extend(plan.children().into_iter().cloned());
     }
 
-    finalize_region_watermarks(merged)
-}
-
-/// Merge a batch of per-region watermark entries into the global merged state.
-///
-/// # Merge strategy: correctness over maximum
-///
-/// Flow checkpoint advancement requires provable watermarks so that incremental
-/// queries never miss rows. This merge uses correctness-first semantics:
-///
-/// | Current state  | New entry       | Result            | Rationale |
-/// |---------------|-----------------|-------------------|-----------|
-/// | Proved(old)   | Proved(same)    | Proved(old)       | Convergent proof, keep |
-/// | Proved(old)   | Proved(diff)    | Conflict([old,diff]) | Ambiguous → degrade to unproved |
-/// | Unproved      | _anything_      | Unproved          | Already unsafe, stays unsafe |
-/// | Conflict{..}  | Proved(seq)     | Conflict[...seq]  | Record for diagnostics |
-///
-/// Using `max(old, new)` would be incorrect because it could advance a
-/// checkpoint past rows that a competing MergeScan sub-stage has not yet
-/// scanned, causing Flow to skip data.
-fn merge_region_watermark_entries(
-    merged: &mut BTreeMap<u64, MergeState>,
-    entries: impl IntoIterator<Item = RegionWatermarkEntry>,
-) {
-    for entry in entries {
-        merged
-            .entry(entry.region_id)
-            .and_modify(|existing| match entry.watermark {
-                None => match existing {
-                    MergeState::Proved(_) => {
-                        *existing = MergeState::Unproved;
-                    }
-                    MergeState::Unproved | MergeState::Conflict { .. } => {}
-                },
-                Some(seq) => match existing {
-                    MergeState::Unproved => {}
-                    MergeState::Proved(existing_seq) if *existing_seq == seq => {}
-                    MergeState::Proved(existing_seq) => {
-                        let old_seq = *existing_seq;
-                        *existing = MergeState::Conflict {
-                            watermarks: vec![old_seq, seq],
-                        };
-                    }
-                    MergeState::Conflict { watermarks } => {
-                        if !watermarks.contains(&seq) {
-                            watermarks.push(seq);
-                        }
-                    }
-                },
-            })
-            .or_insert(match entry.watermark {
-                Some(seq) => MergeState::Proved(seq),
-                None => MergeState::Unproved,
-            });
+    PlanScanReport {
+        piece_watermarks: finalize_piece_watermarks(merged),
+        piece_relations: relations.into_iter().collect(),
+        scanned_regions: states_plan.then(|| scanned_regions.into_iter().collect()),
     }
 }
 
-fn merge_merge_scan_region_watermarks(
-    merged: &mut BTreeMap<u64, MergeState>,
-    regions: impl IntoIterator<Item = u64>,
+/// Merges a batch of piece watermarks into the merged state, keeping every stated boundary.
+///
+/// Two reports of one `(scanned_region, creator, partition_expr)` are two statements about the
+/// same rows, and nothing in them says which of the two this plan covered: the greater would
+/// claim delivery of a range one branch never read, and the lesser would shrink the range the
+/// other branch did read. Both are therefore kept as stated, so a consumer that needs one
+/// boundary for a piece sees the disagreement and refuses it instead of folding it away here.
+fn merge_piece_watermarks(
+    merged: &mut BTreeMap<PieceKey, BTreeSet<u64>>,
+    pieces: impl IntoIterator<Item = PieceWatermark>,
+) {
+    for entry in entries {
+        merged
+            .entry((scanned_region, creator, partition_expr))
+            .or_default()
+            .insert(seq_h);
+    }
+}
+
+/// Merges what the branches of one merge scan reported.
+///
+/// A region the merge scan read whose branches reported no piece of it states nothing: it either
+/// delivered nothing *and* proved so, or it never reported through this protocol at all (an older
+/// datanode in a rolling upgrade sends region-keyed watermarks, which decode to no piece). A
+/// number invented for it — 0 or otherwise — would be accepted as delivery proven up to that
+/// number, so the region is left unstated and the consumer sees a region it cannot place instead
+/// of a bound it never proved. [`PlanScanReport::scanned_regions`] is what names that region for
+/// the consumer: the plan still lists it, so "unstated" is visible rather than self-consistent.
+fn merge_merge_scan_piece_watermarks(
+    merged: &mut BTreeMap<PieceKey, BTreeSet<u64>>,
     sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
 ) {
     let regions = regions.into_iter().collect::<Vec<_>>();
@@ -418,24 +425,33 @@ fn merge_merge_scan_region_watermarks(
     );
 }
 
-fn finalize_region_watermarks(merged: BTreeMap<u64, MergeState>) -> Vec<RegionWatermarkEntry> {
-    merged
-        .into_iter()
-        .map(|(region_id, state)| RegionWatermarkEntry {
-            region_id,
-            watermark: match state {
-                MergeState::Unproved => None,
-                MergeState::Proved(seq) => Some(seq),
-                MergeState::Conflict { watermarks } => {
-                    warn!(
-                        "Conflicting proved watermarks for region {}: {:?}; degrading to unproved",
-                        region_id, watermarks
-                    );
-                    None
-                }
-            },
-        })
-        .collect()
+/// Merges the holder→creator relations the branches of one merge scan reported.
+///
+/// A relation states which creator's domain a holder found it holds and no boundary at all, so
+/// two reports of one relation are one relation: the set is what the round states about the
+/// distribution of the data, not a sequence of deliveries it made.
+fn merge_merge_scan_piece_relations(
+    relations: &mut BTreeSet<PieceRelation>,
+    sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
+) {
+    for metrics in sub_stage_metrics {
+        relations.extend(metrics.piece_relations);
+    }
+}
+
+fn finalize_piece_watermarks(merged: BTreeMap<PieceKey, BTreeSet<u64>>) -> Vec<PieceWatermark> {
+    let mut report = Vec::with_capacity(merged.len());
+    for ((scanned_region, creator, partition_expr), boundaries) in merged {
+        for seq_h in boundaries {
+            report.push(PieceWatermark {
+                scanned_region,
+                creator,
+                partition_expr: partition_expr.clone(),
+                seq_h,
+            });
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -572,10 +588,12 @@ mod tests {
         );
     }
 
-    /// Two branches of one holder read that holder's numbering to 7 and to 9: the further of the
-    /// two is what a consumer advancing from the report can safely skip past.
+    /// Two branches of one holder state that holder's numbering read to 7 and to 9, which is two
+    /// statements about the same rows: the report keeps both, so a consumer that needs one bound
+    /// for the piece sees the disagreement and refuses the round instead of skipping rows only one
+    /// branch read.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_the_furthest_bound_of_one_holder() {
+    fn merge_merge_scan_piece_watermarks_keeps_a_divergent_own_bound() {
         let branch = |seq_h: u64| {
             let report = Arc::new(PieceWatermarkAccumulator::new(9));
             report.state(9, None, seq_h);
@@ -592,16 +610,18 @@ mod tests {
 
             assert_eq!(
                 finalize_piece_watermarks(merged),
-                vec![own_piece(9, 9)],
-                "two bounds of one holder keep the further, in either order"
+                vec![own_piece(9, 7), own_piece(9, 9)],
+                "two boundaries of one piece are kept as stated, in either order"
             );
         }
     }
 
     /// Two reports of one foreign piece state delivery of `(C, 7]` and `(C, 9]` of the creator's
-    /// numbering, whose union is `(C, 9]`: the greater is what a recompute can safely skip past.
+    /// numbering. Nothing in them says which of the two the plan covered, so the report keeps both
+    /// rather than claiming the union: a consumer refusing one piece with two boundaries can retry,
+    /// a consumer handed the greater one would skip the rows only the lesser read.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_the_greatest_foreign_delivery() {
+    fn merge_merge_scan_piece_watermarks_keeps_a_divergent_foreign_delivery() {
         for reports in [[7, 9], [9, 7]] {
             let mut merged = BTreeMap::new();
 
@@ -618,15 +638,16 @@ mod tests {
                 }),
             );
 
+            let divergent = |seq_h: u64| PieceWatermark {
+                scanned_region: 3,
+                creator: 1,
+                partition_expr: None,
+                seq_h,
+            };
             assert_eq!(
                 finalize_piece_watermarks(merged),
-                vec![PieceWatermark {
-                    scanned_region: 3,
-                    creator: 1,
-                    partition_expr: None,
-                    seq_h: 9,
-                }],
-                "two reports of one foreign piece keep the greater, in either order"
+                vec![divergent(7), divergent(9)],
+                "two reports of one foreign piece are kept as stated, in either order"
             );
         }
     }

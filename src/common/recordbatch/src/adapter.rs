@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -718,6 +719,20 @@ pub struct RegionWatermarkEntry {
     pub region_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_regions: Option<Vec<u64>>,
+    /// Which creator's value domains each scanned region found it holds, stated by a round that
+    /// refused to read because the pieces it was dispatched for are not the data distribution it
+    /// has.
+    ///
+    /// A relation is not a boundary: it names no sequence, so a consumer must not advance any
+    /// cursor by it. It replaces the map a round was dispatched from instead: the holders named
+    /// here are the ones that hold those domains, and the ones that no longer hold them are the
+    /// entries the map must drop.
+    ///
+    /// A round that read its pieces states none of these — it reports boundaries instead — and a
+    /// round that found its own distribution pruned away reports nothing either. An older reader
+    /// ignores the field, which is why it is omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piece_relations: Vec<PieceRelation>,
 }
 
 /// One piece a region's scan read, and the boundary it read that piece to.
@@ -744,6 +759,26 @@ pub struct PieceWatermark {
     pub seq_h: u64,
 }
 
+/// One piece a region holds without stating how far it read it: the holder that has the data,
+/// the region that allocated its sequences, and the value domain it is held in.
+///
+/// A round states these instead of reading when the pieces it was dispatched for are not the data
+/// distribution its files have — after a split or a merge moved the data between regions — so the
+/// statement carries no sequence at all: the holder read nothing, and the figure that would bound
+/// it is the caller's map, not this round.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct PieceRelation {
+    /// The holder region that has the data.
+    pub scanned_region: u64,
+    /// The region that allocated the sequences of the rows held.
+    pub creator: u64,
+    /// The value domain the holder has that creator's numbers in, `None` for a whole domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr: Option<String>,
+}
+
 /// The name a scan registers its [`PieceWatermarkAccumulator`] under inside its plan metrics.
 pub const PIECE_WATERMARK_METRIC: &str = "piece_watermarks";
 
@@ -766,6 +801,9 @@ struct PieceWatermarkState {
     /// The boundary this scan read each piece to, keyed by the region that allocated the piece's
     /// numbers and the expression of the piece. A whole domain is the `None` expression.
     pieces: BTreeMap<(u64, Option<String>), u64>,
+    /// The pieces this scan found it holds without reading any of them: the region that allocated
+    /// their numbers and the expression they are held in.
+    relations: BTreeSet<(u64, Option<String>)>,
 }
 
 impl PieceWatermarkAccumulator {
@@ -787,9 +825,33 @@ impl PieceWatermarkAccumulator {
         *stated = (*stated).max(seq_h);
     }
 
-    /// Whether this scan states no piece at all.
+    /// States that this scan holds the piece `(creator, partition_expr)` without reading it.
+    ///
+    /// A piece stated this way carries no boundary, so it never advances a cursor: it states
+    /// which region holds a creator's numbers, and nothing about how far they were read.
+    pub fn state_relation(&self, creator: u64, partition_expr: Option<&str>) {
+        self.lock()
+            .relations
+            .insert((creator, partition_expr.map(str::to_string)));
+    }
+
+    /// The relations this scan states: one entry per held piece, in creator and expression order.
+    pub fn relations(&self) -> Vec<PieceRelation> {
+        self.lock()
+            .relations
+            .iter()
+            .map(|(creator, partition_expr)| PieceRelation {
+                scanned_region: self.scanned_region,
+                creator: *creator,
+                partition_expr: partition_expr.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether this scan states neither a boundary nor a relation.
     pub fn is_empty(&self) -> bool {
-        self.lock().pieces.is_empty()
+        let state = self.lock();
+        state.pieces.is_empty() && state.relations.is_empty()
     }
 
     /// The report this scan states: one entry per piece, in creator and expression order.
@@ -842,12 +904,16 @@ impl CustomMetricValue for PieceWatermarkAccumulator {
             return;
         }
         // Read the other side first so the two sides are never locked at once.
-        let pieces = other.lock().pieces.clone();
+        let (pieces, relations) = {
+            let other = other.lock();
+            (other.pieces.clone(), other.relations.clone())
+        };
         let mut state = self.lock();
         for (piece, seq_h) in pieces {
             let stated = state.pieces.entry(piece).or_default();
             *stated = (*stated).max(seq_h);
         }
+        state.relations.extend(relations);
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -855,10 +921,9 @@ impl CustomMetricValue for PieceWatermarkAccumulator {
     }
 
     fn is_eq(&self, other: &Arc<dyn CustomMetricValue>) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| other.report() == self.report())
+        other.as_any().downcast_ref::<Self>().is_some_and(|other| {
+            other.report() == self.report() && other.relations() == self.relations()
+        })
     }
 }
 

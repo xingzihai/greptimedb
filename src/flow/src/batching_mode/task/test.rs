@@ -3224,6 +3224,11 @@ fn piece(holder: u64, creator: u64, partition_expr: Option<&str>, seq_h: u64) ->
     }
 }
 
+/// The pieces the execution reports are dispatched per holder: each entry names the region whose
+/// numbers it bounds, so one holder's own numbering and the numbering of every region whose file
+/// it adopted are read side by side, and two holders holding copies of one creator's rows keep
+/// their own cursors instead of one folded figure that would skip the rows only the lagging one
+/// still owes.
 #[tokio::test]
 async fn test_sequence_range_producer_emits_the_pieces_the_execution_states() {
     let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
@@ -3240,8 +3245,8 @@ async fn test_sequence_range_producer_emits_the_pieces_the_execution_states() {
         .with_execution(Some(Arc::new(PieceWatermarkExecution {
             watermarks: vec![
                 piece(1024, 1024, None, 10),
-                // One piece of creator 512 stated by two holders: the rows above the least advanced
-                // cursor are the ones neither holder proved consumed.
+                // One piece of creator 512 held by two holders: each reads its own copy from the
+                // boundary it proved, so the two cursors are dispatched side by side.
                 piece(1024, 512, Some(low), 7),
                 piece(2048, 512, Some(low), 9),
             ],
@@ -3263,12 +3268,53 @@ async fn test_sequence_range_producer_emits_the_pieces_the_execution_states() {
             (
                 FLOW_INCREMENTAL_AFTER_SEQS,
                 format!(
-                    r#"{{"512":{{"version":2,"shards":[{{"creator":512,"expr":{},"seq":7}}]}},"1024":{{"version":2,"shards":[{{"creator":1024,"expr":null,"seq":10}}]}},"2048":{{"version":2,"shards":[{{"creator":2048,"expr":null,"seq":20}}]}}}}"#,
+                    r#"{{"1024":{{"version":2,"shards":[{{"creator":1024,"expr":null,"seq":10}},{{"creator":512,"expr":{},"seq":7}}]}},"2048":{{"version":2,"shards":[{{"creator":512,"expr":{},"seq":9}},{{"creator":2048,"expr":null,"seq":20}}]}}}}"#,
+                    serde_json::to_string(low).unwrap(),
                     serde_json::to_string(low).unwrap()
                 ),
             ),
         ]
     );
+}
+
+/// One holder stating two boundaries for the same piece of the same creator is a disagreement
+/// about one range with nothing to fold it by: the greater would skip the rows only the other
+/// statement proves unconsumed, and the lesser would replay rows already delivered. The round is
+/// refused instead of dispatched with either.
+#[tokio::test]
+async fn test_sequence_range_producer_refuses_a_divergent_piece_of_one_holder() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let low = "k0 >= 0 AND k0 < 50";
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![
+                piece(1024, 512, Some(low), 7),
+                piece(1024, 512, Some(low), 9),
+            ],
+        })));
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64)]));
+
+    let err = task
+        .build_flow_query_extensions(true, true)
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("two different cursors"),
+        "the round names the disagreement: {message}"
+    );
+    assert!(message.contains("512"), "and the piece: {message}");
 }
 
 #[tokio::test]
@@ -3342,7 +3388,7 @@ async fn test_full_round_states_the_pieces_the_execution_reports() {
             (
                 FLOW_INCREMENTAL_AFTER_SEQS,
                 format!(
-                    r#"{{"512":{{"version":2,"shards":[{{"creator":512,"expr":{},"seq":7}}]}},"1024":{{"version":2,"shards":[{{"creator":1024,"expr":null,"seq":10}}]}}}}"#,
+                    r#"{{"1024":{{"version":2,"shards":[{{"creator":1024,"expr":null,"seq":10}},{{"creator":512,"expr":{},"seq":7}}]}}}}"#,
                     serde_json::to_string(low).unwrap()
                 ),
             ),
@@ -5248,11 +5294,11 @@ async fn test_piece_fenced_round_dispatches_its_manifest_and_proves_nothing_alon
     assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
 }
 
-/// The manifest a round states names every piece once, with the range stated for it, and every
-/// holder that must read it. Two holders of one piece keep their own entry while the piece itself
-/// is stated once; an empty piece keeps `until == after` instead of becoming an open scan.
+/// The manifest a round states files each piece under the holder that reads it, with the range
+/// fenced for it. Two holders of one piece each state their own entry, and an empty piece keeps
+/// `until == after` instead of becoming an open scan.
 #[tokio::test]
-async fn test_piece_fenced_extensions_state_each_piece_once_with_every_holder() {
+async fn test_piece_fenced_extensions_state_each_holders_pieces() {
     let TestTaskParts { task, .. } = new_fenced_incremental_test_task().await;
     let pieces = vec![
         fenced_piece(1, 9, Some("lo"), 10, 20),
@@ -5280,15 +5326,20 @@ async fn test_piece_fenced_extensions_state_each_piece_once_with_every_holder() 
     let after_seqs: serde_json::Value =
         serde_json::from_str(by_key[FLOW_INCREMENTAL_AFTER_SEQS]).unwrap();
     assert_eq!(
-        after_seqs["9"]["shards"],
+        after_seqs["1"]["shards"],
         serde_json::json!([
-            {"creator": 9, "expr": "hi", "seq": 20, "until": 45},
             {"creator": 9, "expr": "lo", "seq": 10, "until": 20},
+            {"creator": 9, "expr": "hi", "seq": 20, "until": 45},
         ]),
-        "one piece per (creator, expression), stated once, in expression order"
+        "the first holder states the two pieces of creator 9 it is fenced to, once each"
     );
     assert_eq!(
-        after_seqs["8"]["shards"],
+        after_seqs["2"]["shards"],
+        serde_json::json!([{"creator": 9, "expr": "lo", "seq": 10, "until": 20}]),
+        "the second holder states its own copy of the piece, under its own entry"
+    );
+    assert_eq!(
+        after_seqs["3"]["shards"],
         serde_json::json!([{"creator": 8, "expr": null, "seq": 7, "until": 7}]),
         "an empty piece keeps its empty range"
     );
@@ -5388,8 +5439,8 @@ async fn test_piece_fenced_extensions_never_supplement_from_watermarks_or_checkp
         serde_json::from_str(by_key[FLOW_INCREMENTAL_AFTER_SEQS]).unwrap();
     assert_eq!(
         after_seqs,
-        serde_json::json!({"3": {"version": 2, "shards": [{"creator": 3, "expr": null, "seq": 1, "until": 2}]}}),
-        "only the fenced piece is stated, with its own bounds"
+        serde_json::json!({"1": {"version": 2, "shards": [{"creator": 3, "expr": null, "seq": 1, "until": 2}]}}),
+        "only the fenced piece is stated, under the holder that reads it, with its own bounds"
     );
     assert!(
         !by_key[FLOW_INCREMENTAL_AFTER_SEQS].contains("99"),

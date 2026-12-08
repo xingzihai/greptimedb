@@ -223,13 +223,19 @@ pub struct FlowQueryExtensions {
     /// region piece by piece is carried in [`Self::incremental_after_shards`] instead, so a
     /// region-level number is never derived from piece cursors and no stated bound is dropped.
     pub incremental_after_seqs: Option<HashMap<u64, u64>>,
-    /// Maps a creator region id -> every cursor piece the producer stated for it, keyed by
-    /// [`CursorShard::partition_expr`] (`None` for the creator's whole value domain).
+    /// Maps a holder region id -> every cursor piece that holder must read, each stating the
+    /// region that allocated the numbers it bounds ([`CursorShard::creator`]) and the expression
+    /// of the domain it selects ([`CursorShard::partition_expr`], `None` for a whole domain).
     ///
     /// A piece bounds the rows of the value domain its expression selects with
     /// `seq < row sequence <= until`. Set for a payload that states any region piece by piece;
     /// a region that payload states as one number contributes its single whole-domain piece
     /// ([`CursorShard::whole_domain`]). Only a physical piece read can enforce these bounds.
+    ///
+    /// The entry is per holder, not per creator: a holder that adopted a file of another region
+    /// states that region's numbers under its own entry, at the boundary that holder proved, so
+    /// two holders reading one creator's numbers keep two cursors instead of folding them into
+    /// one. Folding them would skip the rows only the lagging holder still owes.
     pub incremental_after_shards: Option<HashMap<u64, Vec<CursorShard>>>,
     /// Incremental read mode requested by the caller.
     pub incremental_mode: Option<FlowIncrementalMode>,
@@ -348,6 +354,83 @@ impl FlowQueryExtensions {
         }))
     }
 
+    /// Whether this request selects, per holder, the pieces it must read.
+    pub fn is_piece_fenced(&self) -> bool {
+        self.piece_holders.is_some()
+    }
+
+    /// Refuses a source scan the piece selection does not plan.
+    ///
+    /// A fenced round is complete only over the holders it was planned for. A region that runs
+    /// the request without being one of them would read pieces nobody assigned it, so it is
+    /// refused before it opens anything instead of widening the round's fence.
+    pub fn validate_holder_for_scan(&self, source_region_id: RegionId) -> Result<()> {
+        let Some(holders) = &self.piece_holders else {
+            return Ok(());
+        };
+        if !holders.contains_key(&source_region_id.as_u64()) {
+            return Err(invalid_query_context_extension(format!(
+                "Region {} is not planned in {} as a holder of any piece, so it must not read \
+                 them",
+                source_region_id, FLOW_PIECE_HOLDERS
+            )));
+        }
+        Ok(())
+    }
+
+    /// The pieces `holder` must read, resolved to the cursor pieces the payload files under it.
+    ///
+    /// The payload is keyed by holder, so the entry is what that one holder proved: the numbers it
+    /// allocated itself and the numbers of every region whose file it adopted, each under its own
+    /// creator. A fenced request reads only the pieces its selection plans for the holder; every
+    /// other physical read reads the whole entry, and a holder the payload files nothing under
+    /// states no piece at all ([`unstated_holder_shards`]).
+    pub fn holder_cursor_shards(
+        &self,
+        holder: RegionId,
+    ) -> Option<Arc<BTreeMap<u64, Vec<CursorShard>>>> {
+        let Some(pieces) = self.incremental_after_shards.as_ref() else {
+            return self.region_keyed_cursor_shards();
+        };
+        let Some(stated) = pieces.get(&holder.as_u64()) else {
+            return self
+                .piece_holders
+                .is_none()
+                .then(|| unstated_holder_shards(holder));
+        };
+        let planned = self
+            .piece_holders
+            .as_ref()
+            .and_then(|holders| holders.get(&holder.as_u64()));
+        let mut shards: BTreeMap<u64, Vec<CursorShard>> = BTreeMap::new();
+        for stated in stated {
+            if let Some(planned) = planned
+                && !planned.iter().any(|piece| {
+                    piece.creator == stated.creator
+                        && piece.partition_expr.as_deref() == stated.partition_expr.as_deref()
+                })
+            {
+                continue;
+            }
+            shards
+                .entry(stated.creator)
+                .or_default()
+                .push(stated.clone());
+        }
+        Some(Arc::new(shards))
+    }
+
+    /// Whether a scan of `source_region_id` must apply the incremental bound the payload states.
+    ///
+    /// Under a physical-sequence read the scanned region may be absent from the cursor map: a
+    /// region whose pieces the map has never carried owes every row it numbered itself, which is
+    /// the whole-domain piece of its own numbering that [`Self::holder_cursor_shards`] falls back
+    /// to, and the rows of a file it adopted are bounded by the piece the region's entry states
+    /// of that file's creator. A region that holds such a file without the creator's piece is
+    /// refused by the engine rather than bounded by a figure of another clock. Every other read
+    /// needs its own region's cursor, because nothing else bounds the rows it has not consumed,
+    /// and a payload that states cursors but names no region at all states no bound for any file
+    /// and is refused.
     pub fn validate_for_scan(&self, source_region_id: RegionId) -> Result<bool> {
         if self.sink_table_id.is_some() && self.sink_table_id == Some(source_region_id.table_id()) {
             return Ok(false);
@@ -409,39 +492,13 @@ impl FlowQueryExtensions {
         should_collect_region_watermark(self.return_region_seq, self.states_cursors())
     }
 
-    /// The cursor of the least advanced piece of `region_id`.
+    /// The cursor pieces a region-keyed payload states, one whole-domain piece per region.
     ///
-    /// A read of the region's own memtables and files cannot tell which piece a row belongs to,
-    /// so it has to start after the least advanced one: the highest bound would drop the rows of
-    /// a piece that has not been consumed yet. The result is a lower pruning bound for the whole
-    /// read, not the cursor of any row, and it is never written back as a cursor.
-    pub fn region_cursor(&self, region_id: u64) -> Option<SequenceNumber> {
-        match &self.incremental_after_shards {
-            Some(pieces) => pieces.get(&region_id)?.iter().map(|piece| piece.seq).min(),
-            None => self
-                .incremental_after_seqs
-                .as_ref()?
-                .get(&region_id)
-                .copied(),
-        }
-    }
-
-    /// The cursor pieces of every creator region, as a scan request carries them.
-    ///
-    /// Only a physical piece read of an adopted file needs them: it is the only read that
-    /// compares a row's number against the domain the number was allocated in. The pieces are
-    /// carried as stated: the snapshot upper bound of the scanned region says nothing about the
-    /// numbers another region allocated, so it must not cap their bounds. A region-keyed payload
-    /// contributes one whole-domain piece per region ([`CursorShard::whole_domain`]).
-    pub fn creator_cursor_shards(&self) -> Option<Arc<BTreeMap<u64, Vec<CursorShard>>>> {
-        if let Some(pieces) = &self.incremental_after_shards {
-            return Some(Arc::new(
-                pieces
-                    .iter()
-                    .map(|(region_id, pieces)| (*region_id, pieces.clone()))
-                    .collect(),
-            ));
-        }
+    /// Such a payload states one number per region and says nothing about which holder reads the
+    /// numbers, so the number bounds that region's numbers wherever its rows are held: a holder
+    /// that adopted a file of another region reads that region's cursor in that region's clock,
+    /// which is what a whole-domain piece of the creator states.
+    pub fn region_keyed_cursor_shards(&self) -> Option<Arc<BTreeMap<u64, Vec<CursorShard>>>> {
         let cursors = self.incremental_after_seqs.as_ref()?;
         Some(Arc::new(
             cursors
@@ -455,6 +512,44 @@ impl FlowQueryExtensions {
                 .collect(),
         ))
     }
+
+    /// The cursor of the least advanced piece of the numbers `region_id` allocated itself.
+    ///
+    /// A read of the region's own memtables and files cannot tell which piece a row belongs to,
+    /// so it has to start after the least advanced one: the highest bound would drop the rows of
+    /// a piece that has not been consumed yet. The result is a lower pruning bound for the whole
+    /// read, not the cursor of any row, and it is never written back as a cursor. Pieces of
+    /// another region's numbering do not bound it: their rows are decided against the cursor of
+    /// that region, which a physical piece read carries beside this one.
+    pub fn region_cursor(&self, region_id: u64) -> Option<SequenceNumber> {
+        match &self.incremental_after_shards {
+            Some(pieces) => pieces
+                .get(&region_id)?
+                .iter()
+                .filter(|piece| piece.creator == region_id)
+                .map(|piece| piece.seq)
+                .min(),
+            None => self
+                .incremental_after_seqs
+                .as_ref()?
+                .get(&region_id)
+                .copied(),
+        }
+    }
+}
+
+/// The pieces a physical read of `holder` states when the payload files no piece under it: the
+/// region has never been carried, so nothing it numbered itself was read and its whole value
+/// domain is owed from the beginning.
+///
+/// The rows of a file it adopted are the numbers of that file's creator, so they are bounded by
+/// that creator's pieces and not by this one: a read that holds such a file without the creator's
+/// cursor is refused by the engine rather than bounded by a figure of another clock.
+pub fn unstated_holder_shards(holder: RegionId) -> Arc<BTreeMap<u64, Vec<CursorShard>>> {
+    Arc::new(BTreeMap::from([(
+        holder.as_u64(),
+        vec![CursorShard::whole_domain(holder.as_u64(), 0)],
+    )]))
 }
 
 /// Returns whether query-level remote dynamic filter propagation is enabled.
@@ -504,7 +599,7 @@ const CURSOR_SHARD_VERSION: u64 = 2;
 enum ParsedCursors {
     /// Region-keyed: one number per region, the region's complete value domain.
     Scalars(HashMap<u64, SequenceNumber>),
-    /// Expression-keyed: at least one region stated its cursors piece by piece.
+    /// Holder-keyed: at least one region stated its cursors piece by piece.
     Pieces(HashMap<u64, Vec<CursorShard>>),
 }
 
@@ -513,10 +608,12 @@ enum ParsedCursors {
 /// * region-keyed: `{"<region_id>": seq}` — one cursor for the region's complete value domain
 ///   ([`CursorShard::whole_domain`]). This is what a producer that only knows a region-level
 ///   cursor states, and it means exactly what it always meant;
-/// * expression-keyed: `{"<region_id>": {"version": 2, "shards": [{"expr": "<partition expr
-///   json>" | null, "seq": seq, "until": seq?}, ...]}}` — one cursor piece per partition
-///   expression of that region, `null` selecting the region's complete value domain. `until` is
-///   optional, and an absent key and an explicit `null` both state no upper bound.
+/// * piece-keyed: `{"<holder region_id>": {"version": 2, "shards": [{"creator": region_id,
+///   "expr": "<partition expr json>" | null, "seq": seq, "until": seq?}, ...]}}` — the pieces one
+///   holder region must read, each naming the region that allocated the numbers it bounds and the
+///   partition expression of the domain it selects, `null` selecting a complete value domain.
+///   `until` is optional, and an absent key and an explicit `null` both state no upper bound. A
+///   piece that states no `creator` belongs to the region it is filed under.
 ///
 /// A payload that states any region piece by piece is read as piece cursors for all of them, so
 /// no stated expression or bound can be dropped on the way to a scan.
@@ -714,19 +811,18 @@ fn validate_piece_holders(
         )));
     }
 
-    let states = |piece: &PieceRef| {
-        pieces.get(&piece.creator).is_some_and(|shards| {
-            shards
-                .iter()
-                .any(|shard| shard.partition_expr.as_deref() == piece.partition_expr.as_deref())
-        })
-    };
     for (holder, planned) in holders {
         for piece in planned {
-            if !states(piece) {
+            let stated = pieces.get(holder).is_some_and(|shards| {
+                shards.iter().any(|shard| {
+                    shard.creator == piece.creator
+                        && shard.partition_expr.as_deref() == piece.partition_expr.as_deref()
+                })
+            });
+            if !stated {
                 return Err(invalid_query_context_extension(format!(
                     "Holder region {} plans a piece of creator {} (expression {}) that {} does \
-                     not state",
+                     not state under the holder",
                     holder,
                     piece.creator,
                     piece.partition_expr.as_deref().unwrap_or("whole domain"),
@@ -736,19 +832,22 @@ fn validate_piece_holders(
         }
     }
 
-    for (creator, shards) in pieces {
+    for (holder, shards) in pieces {
         for shard in shards {
-            let planned = holders.values().flatten().any(|piece| {
-                piece.creator == *creator
-                    && piece.partition_expr.as_deref() == shard.partition_expr.as_deref()
+            let planned = holders.get(holder).is_some_and(|planned| {
+                planned.iter().any(|piece| {
+                    piece.creator == shard.creator
+                        && piece.partition_expr.as_deref() == shard.partition_expr.as_deref()
+                })
             });
             if !planned {
                 return Err(invalid_query_context_extension(format!(
-                    "The piece of creator {} (expression {}) that {} states is planned for no \
-                     holder",
-                    creator,
+                    "The piece of creator {} (expression {}) that {} states under holder region \
+                     {} is planned for no holder",
+                    shard.creator,
                     shard.partition_expr.as_deref().unwrap_or("whole domain"),
-                    FLOW_INCREMENTAL_AFTER_SEQS
+                    FLOW_INCREMENTAL_AFTER_SEQS,
+                    holder
                 )));
             }
         }
@@ -756,9 +855,9 @@ fn validate_piece_holders(
     Ok(())
 }
 
-/// Writes cursor pieces in the expression-keyed [`FLOW_INCREMENTAL_AFTER_SEQS`] form that
-/// [`parse_incremental_after_seqs`] reads back: one versioned object per region, one piece per
-/// partition expression of that region.
+/// Writes cursor pieces in the piece-keyed [`FLOW_INCREMENTAL_AFTER_SEQS`] form that
+/// [`parse_incremental_after_seqs`] reads back: one versioned object per holder region, one piece
+/// per creator and partition expression that holder reads.
 ///
 /// The pieces are written as stated: a piece with an upper bound states `until`, and a piece
 /// without one leaves the key out, which reads back as no bound.
@@ -1032,20 +1131,21 @@ fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorSha
     Ok(pieces)
 }
 
-/// Two pieces of one region with the same expression state two different cursors for the same
-/// value domain, and nothing in the payload says which of them bounds a row.
+/// Two pieces of one holder with the same creator and expression state two different cursors for
+/// the same value domain, and nothing in the payload says which of them bounds a row.
 fn reject_repeated_pieces(region_id: u64, pieces: &[CursorShard]) -> Result<()> {
     let mut identities = pieces
         .iter()
-        .map(|piece| piece.partition_expr.as_deref())
+        .map(|piece| (piece.creator, piece.partition_expr.clone()))
         .collect::<Vec<_>>();
-    identities.sort_unstable();
+    identities.sort();
     if let Some(repeated) = identities.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(invalid_query_context_extension(format!(
-            "Region {} states more than one cursor for the partition expression {} in {}: which \
-             of them bounds a row is ambiguous",
+            "Region {} states more than one cursor for the numbers of creator {} under the \
+             partition expression {} in {}: which of them bounds a row is ambiguous",
             region_id,
-            repeated[0].unwrap_or("null"),
+            repeated[0].0,
+            repeated[0].1.as_deref().unwrap_or("null"),
             FLOW_INCREMENTAL_AFTER_SEQS
         )));
     }
@@ -1454,7 +1554,7 @@ mod flow_extension_tests {
         );
         assert!(!parsed.states_piece_cursors());
         assert_eq!(
-            parsed.creator_cursor_shards(),
+            parsed.region_keyed_cursor_shards(),
             Some(Arc::new(BTreeMap::from([
                 (7, vec![CursorShard::whole_domain(7, 10)]),
                 (8, vec![CursorShard::whole_domain(8, 20)]),
@@ -1496,7 +1596,7 @@ mod flow_extension_tests {
         assert_eq!(Some(4), parsed.region_cursor(7));
         assert_eq!(parsed.incremental_after_seqs, None);
         assert_eq!(
-            parsed.creator_cursor_shards(),
+            parsed.holder_cursor_shards(RegionId::new(0, 7)),
             Some(Arc::new(BTreeMap::from([(
                 7,
                 vec![
@@ -1555,8 +1655,17 @@ mod flow_extension_tests {
         let payload = incremental_after_shards_payload(&pieces).unwrap();
 
         assert_eq!(
-            parse_after_seqs(&payload).unwrap().creator_cursor_shards(),
-            Some(Arc::new(pieces)),
+            parse_after_seqs(&payload)
+                .unwrap()
+                .holder_cursor_shards(RegionId::new(0, 7)),
+            Some(Arc::new(BTreeMap::from([(7, pieces[&7].clone())]))),
+            "{payload}"
+        );
+        assert_eq!(
+            parse_after_seqs(&payload)
+                .unwrap()
+                .holder_cursor_shards(RegionId::new(0, 8)),
+            Some(Arc::new(BTreeMap::from([(8, pieces[&8].clone())]))),
             "{payload}"
         );
     }
@@ -1664,7 +1773,7 @@ mod flow_extension_tests {
         assert_eq!(
             parse_after_seqs(r#"{"8":{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]}}"#)
                 .unwrap()
-                .creator_cursor_shards(),
+                .holder_cursor_shards(RegionId::new(0, 8)),
             Some(Arc::new(BTreeMap::from([(
                 8,
                 vec![CursorShard::whole_domain(8, 2).with_until(9)],
@@ -1702,11 +1811,18 @@ mod flow_extension_tests {
         assert!(parsed.states_piece_cursors());
         assert_eq!(parsed.incremental_after_seqs, None);
         assert_eq!(
-            parsed.creator_cursor_shards(),
-            Some(Arc::new(BTreeMap::from([
-                (7, vec![CursorShard::whole_domain(7, 10)]),
-                (8, vec![CursorShard::whole_domain(8, 5).with_until(6)]),
-            ])))
+            parsed.holder_cursor_shards(RegionId::new(0, 7)),
+            Some(Arc::new(BTreeMap::from([(
+                7,
+                vec![CursorShard::whole_domain(7, 10)]
+            )])))
+        );
+        assert_eq!(
+            parsed.holder_cursor_shards(RegionId::new(0, 8)),
+            Some(Arc::new(BTreeMap::from([(
+                8,
+                vec![CursorShard::whole_domain(8, 5).with_until(6)]
+            )])))
         );
         assert_eq!(Some(10), parsed.region_cursor(7));
         assert_eq!(Some(5), parsed.region_cursor(8));
@@ -1754,7 +1870,7 @@ mod flow_extension_tests {
         assert!(parsed.read_row_sequence);
         assert!(!parsed.states_piece_cursors());
         assert_eq!(
-            parsed.creator_cursor_shards(),
+            parsed.region_keyed_cursor_shards(),
             Some(Arc::new(BTreeMap::from([(
                 7,
                 vec![CursorShard::whole_domain(7, 10)]
@@ -2006,22 +2122,56 @@ mod flow_extension_tests {
 
     /// [`fenced_extensions`] with explicit selection and payload entries, so a test can state a
     /// selection that references a piece the payload does not state, or a piece no holder reads.
+    ///
+    /// Every stated piece is filed under the holder that plans it, which is where a payload files
+    /// the pieces one holder reads; the creator it names stays the creator of its numbers.
     fn fenced_extensions_of(
         planned: &[(RegionId, RegionId, Option<&str>)],
         stated: &[(RegionId, Option<&str>, u64, u64)],
     ) -> HashMap<String, String> {
-        let mut by_creator: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+        let mut by_holder: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+        for (holder, creator, expr) in planned {
+            let Some((_, _, after, until)) =
+                stated.iter().find(|(stated_creator, stated_expr, _, _)| {
+                    stated_creator == creator && stated_expr == expr
+                })
+            else {
+                continue;
+            };
+            by_holder
+                .entry(holder.as_u64())
+                .or_default()
+                .push(serde_json::json!({
+                    "creator": creator.as_u64(),
+                    "expr": expr,
+                    "seq": after,
+                    "until": until,
+                }));
+        }
+        // A stated piece no holder plans is filed under its own creator, which is a holder the
+        // selection never names: that is what makes it a piece nobody reads.
         for (creator, expr, after, until) in stated {
-            by_creator
+            let planned_here = planned.iter().any(|(_, planned_creator, planned_expr)| {
+                planned_creator == creator && planned_expr == expr
+            });
+            if planned_here {
+                continue;
+            }
+            by_holder
                 .entry(creator.as_u64())
                 .or_default()
-                .push(serde_json::json!({"expr": expr, "seq": after, "until": until}));
+                .push(serde_json::json!({
+                    "creator": creator.as_u64(),
+                    "expr": expr,
+                    "seq": after,
+                    "until": until,
+                }));
         }
-        let payload = by_creator
+        let payload = by_holder
             .into_iter()
-            .map(|(creator, shards)| {
+            .map(|(holder, shards)| {
                 (
-                    creator.to_string(),
+                    holder.to_string(),
                     serde_json::json!({"version": 2, "shards": shards}),
                 )
             })

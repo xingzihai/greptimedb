@@ -1196,8 +1196,8 @@ pub(crate) fn scan_flat_mem_ranges(
             part_metrics.inc_build_reader_cost(build_reader_start.elapsed());
 
             while let Some(record_batch) = iter.next().transpose()? {
-                // A fenced read decides every own row against its piece before delivering it, so
-                // a row a piece does not owe is not output.
+                // A physical-sequence read decides every own row against its piece before
+                // delivering it, so a row a piece already consumed is not output again.
                 let Some(record_batch) = stream_ctx
                     .input
                     .strict_memtable_piece_filter(record_batch)?

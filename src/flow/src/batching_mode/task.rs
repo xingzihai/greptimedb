@@ -1596,6 +1596,11 @@ impl BatchingTask {
     /// Taking part is read from the reports, not from the plan: the plan of a fenced round names
     /// the holders it was built for, so a plan-level set would count a holder whose branch never
     /// reported as having taken part.
+    ///
+    /// A piece is proved read only when the reports state exactly one boundary for it and that
+    /// boundary is the fenced one. Two boundaries for one piece of one holder are two statements
+    /// about the same rows, and the one that matches the fence is not made true by the other: a
+    /// round that states both proved neither.
     fn piece_round_failure(res: &OutputWithMetrics, pieces: &[FencedPiece]) -> Option<String> {
         if let Some(error) = res.metrics.completion_error() {
             return Some(format!("the fenced query did not complete: {error}"));
@@ -1606,23 +1611,36 @@ impl BatchingTask {
                     .to_string(),
             );
         }
-        let reported = res.piece_watermarks().unwrap_or_default();
-        let missing = pieces
+        let mut stated = BTreeMap::<(u64, u64, Option<String>), BTreeSet<u64>>::new();
+        for watermark in res.piece_watermarks().unwrap_or_default() {
+            stated
+                .entry((
+                    watermark.scanned_region,
+                    watermark.creator,
+                    watermark.partition_expr,
+                ))
+                .or_default()
+                .insert(watermark.seq_h);
+        }
+        let unproved = pieces
             .iter()
             .filter(|piece| {
-                !reported.iter().any(|watermark| {
-                    watermark.scanned_region == piece.scanned_region
-                        && watermark.creator == piece.creator
-                        && watermark.partition_expr == piece.partition_expr
-                        && watermark.seq_h == piece.until
-                })
+                stated
+                    .get(&(
+                        piece.scanned_region,
+                        piece.creator,
+                        piece.partition_expr.clone(),
+                    ))
+                    .is_none_or(|boundaries| {
+                        boundaries.len() != 1 || !boundaries.contains(&piece.until)
+                    })
             })
             .collect::<Vec<_>>();
-        if missing.is_empty() {
+        if unproved.is_empty() {
             return None;
         }
         Some(format!(
-            "the piece-fenced round did not read every piece it fenced to its bound: pieces {missing:?} were reported by nobody, or at a boundary other than the one they were fenced with"
+            "the piece-fenced round did not read every piece it fenced to its bound: pieces {unproved:?} were reported by nobody, at a boundary other than the one they were fenced with, or at more than one boundary"
         ))
     }
 

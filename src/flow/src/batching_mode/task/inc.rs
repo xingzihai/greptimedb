@@ -420,10 +420,10 @@ impl BatchingTask {
             return Ok(None);
         }
 
-        // One cursor piece per `(creator, expression)`, whatever holder delivers it: the bounds
-        // belong to the creator's numbering, not to the holder reading it. Two holders stating
-        // different bounds for one piece disagree about the same rows, and a whole-domain piece
-        // beside a finer one of the same creator leaves no row the finer piece decides alone.
+        // The fence states one range per `(creator, expression)`: a piece fenced at two ranges in
+        // one round is two statements about the same rows with nothing to fold them by, and a
+        // whole-domain piece beside a finer one of the same creator leaves no row the finer piece
+        // decides alone. Both are refused before anything is dispatched.
         let mut by_creator: BTreeMap<u64, BTreeMap<Option<String>, (u64, u64)>> = BTreeMap::new();
         let mut by_holder: BTreeMap<u64, Vec<PieceRef>> = BTreeMap::new();
         for piece in pieces {
@@ -481,18 +481,21 @@ impl BatchingTask {
             }
         }
 
-        let cursor_pieces = by_creator
-            .into_iter()
-            .map(|(creator, stated)| {
-                let shards = stated
-                    .into_iter()
-                    .map(|(partition_expr, (after, until))| {
-                        CursorShard::new(creator, partition_expr, after).with_until(until)
-                    })
-                    .collect::<Vec<_>>();
-                (creator, shards)
-            })
-            .collect::<BTreeMap<_, _>>();
+        // The payload is filed under each holder that reads the piece, and each entry names the
+        // region that allocated the numbers it bounds: one creator's fence stated for two
+        // holders reaches both of them, and neither has to know about the other's copy.
+        let mut cursor_pieces: BTreeMap<u64, Vec<CursorShard>> = BTreeMap::new();
+        for piece in pieces {
+            let held = cursor_pieces.entry(piece.scanned_region).or_default();
+            if !held.iter().any(|stated| {
+                stated.creator == piece.creator && stated.partition_expr == piece.partition_expr
+            }) {
+                held.push(
+                    CursorShard::new(piece.creator, piece.partition_expr.clone(), piece.after)
+                        .with_until(piece.until),
+                );
+            }
+        }
         let after_seqs = incremental_after_shards_payload(&cursor_pieces).map_err(|err| {
             UnexpectedSnafu {
                 reason: format!(
@@ -526,6 +529,8 @@ impl BatchingTask {
     ///
     /// `checkpoints` supplement the region-keyed cursors a delta reads below; a round that states
     /// no region-level cursor of its own passes none, so the payload is exactly the map's pieces.
+    /// A report that states two boundaries for one piece of one holder has nothing to fold them
+    /// by, so the round is refused rather than dispatched with either of them.
     fn piece_cursor_payload(
         &self,
         checkpoints: &BTreeMap<u64, u64>,
@@ -537,65 +542,81 @@ impl BatchingTask {
         else {
             return Ok(None);
         };
-        match piece_cursor_shards(checkpoints, &watermarks) {
-            Some(shards) => {
-                let payload = incremental_after_shards_payload(&shards).map_err(|err| {
-                    UnexpectedSnafu {
-                        reason: format!("Failed to serialize piece cursors: {err}"),
-                    }
-                    .build()
-                })?;
-                Ok(Some(payload))
+        let Some(shards) = piece_cursor_shards(checkpoints, &watermarks)? else {
+            return Ok(None);
+        };
+        let payload = incremental_after_shards_payload(&shards).map_err(|err| {
+            UnexpectedSnafu {
+                reason: format!("Failed to serialize piece cursors: {err}"),
             }
-            None => Ok(None),
-        }
+            .build()
+        })?;
+        Ok(Some(payload))
     }
 }
 
-/// The cursor pieces a delta reads with, grouped by the region that allocated the rows'
-/// sequences.
+/// The cursor pieces a delta reads with, grouped by the holder region that reads them.
 ///
-/// A piece is filed under its creator because that is the region a scan compares a row's number
-/// against, whichever holder it reads the row from, and under the holder-side expression the
-/// rows were held in. Two holders stating different cursors of one `(creator, expression)` piece
-/// keep the least advanced one: a row above it is a row no holder proved consumed, and skipping
-/// it is the only way to lose it. A checkpointed region the watermarks never name as a creator
-/// keeps the whole-domain piece its region-keyed checkpoint stated.
+/// A report states, per holder, how far that holder read each piece: the numbers it allocated
+/// itself and the numbers of every region whose file it adopted, each under its own creator. Each
+/// piece is filed under the holder that read it, so a merge that moved a file leaves the file's
+/// creator beside the holder that now reads those numbers as one more entry of that holder — the
+/// two clocks keep their own cursors and are dispatched together.
+///
+/// Two boundaries stated for one holder and one piece are two cursors for the same rows with
+/// nothing to fold them by: the greater would skip the rows only the other states were read, the
+/// lesser would replay rows already consumed. The round is refused instead of read. Two *holders*
+/// stating different boundaries is not a disagreement — each reads its own copy of the rows.
+///
+/// A checkpointed region the watermarks state no piece of its own numbering for keeps the
+/// whole-domain piece its region-keyed checkpoint stated.
 fn piece_cursor_shards(
     checkpoints: &BTreeMap<u64, u64>,
     watermarks: &[PieceWatermark],
-) -> Option<BTreeMap<u64, Vec<CursorShard>>> {
-    let mut pieces: BTreeMap<u64, BTreeMap<Option<String>, u64>> = BTreeMap::new();
+) -> std::result::Result<Option<BTreeMap<u64, Vec<CursorShard>>>, Error> {
+    let mut pieces: BTreeMap<u64, Vec<CursorShard>> = BTreeMap::new();
     for watermark in watermarks {
-        pieces
-            .entry(watermark.creator)
-            .or_default()
-            .entry(watermark.partition_expr.clone())
-            .and_modify(|seq| *seq = (*seq).min(watermark.seq_h))
-            .or_insert(watermark.seq_h);
+        let stated = CursorShard::new(
+            watermark.creator,
+            watermark.partition_expr.clone(),
+            watermark.seq_h,
+        );
+        let held = pieces.entry(watermark.scanned_region).or_default();
+        match held.iter().find(|piece| {
+            piece.creator == stated.creator && piece.partition_expr == stated.partition_expr
+        }) {
+            Some(previous) if previous.seq != stated.seq => {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Reads two different cursors for the numbers of region {} under the \
+                         partition expression {} in one holder: {} and {} are both stated as the \
+                         boundary holder {} read that piece to, and neither is a basis for \
+                         folding the other away",
+                        stated.creator,
+                        stated.partition_expr.as_deref().unwrap_or("whole domain"),
+                        previous.seq,
+                        stated.seq,
+                        watermark.scanned_region
+                    ),
+                }
+                .fail();
+            }
+            Some(_) => {}
+            None => held.push(stated),
+        }
     }
     if pieces.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     for (region_id, seq) in checkpoints {
-        pieces
-            .entry(*region_id)
-            .or_insert_with(|| BTreeMap::from([(None, *seq)]));
+        let held = pieces.entry(*region_id).or_default();
+        if !held.iter().any(|piece| piece.creator == *region_id) {
+            held.push(CursorShard::whole_domain(*region_id, *seq));
+        }
     }
 
-    Some(
-        pieces
-            .into_iter()
-            .map(|(region_id, pieces)| {
-                let shards = pieces
-                    .into_iter()
-                    .map(|(partition_expr, seq)| CursorShard::new(region_id, partition_expr, seq))
-                    .collect();
-                (region_id, shards)
-            })
-            .collect(),
-    )
+    Ok(Some(pieces))
 }
 
 /// Writes [`FLOW_PIECE_HOLDERS`]: one entry per holder, naming the pieces it must read by the

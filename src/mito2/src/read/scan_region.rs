@@ -508,10 +508,16 @@ impl ScanRegion {
     ///    identity that names no expression is stored as the whole domain, so every reader that
     ///    decides which row a piece selects reads it the same way.
     ///
-    /// The own region's shards are then capped at `H`: a row this region numbered above the
-    /// read's own snapshot does not exist yet in this read, so no piece owes it. A creator's
-    /// shards are left alone, because the holder's `H` states nothing about another region's
-    /// numbers.
+    /// Only the shards the map names are validated: a map that merely lacks the scanned region
+    /// passes, because that region's own files are bounded from `0` up to `H`
+    /// ([`ScanInput::row_sequence_filter`]) and the files it adopted are bounded by the shard of
+    /// their creator, or refused when the map names no creator either.
+    ///
+    /// An own shard that states no upper bound of its own is then capped at `H`: a row this
+    /// region numbered above the read's own snapshot does not exist yet in this read, so no piece
+    /// owes it. A shard that states one keeps it, so the round states the fence back at the
+    /// figure the caller gave rather than at a narrower one. A creator's shards are left alone,
+    /// because the holder's `H` states nothing about another region's numbers.
     fn exact_creator_cursor_shards(
         &self,
         sequence_range: Option<SequenceRange>,
@@ -684,29 +690,32 @@ impl ScanRegion {
                             }
                             .fail();
                         }
-                        // The boundary the round signs for a piece of this region's own
-                        // numbering is the bound it was given, capped by what the region has
+                        // A piece of this region's own numbering without a bound of its own is
+                        // read to what the round was given, capped by what the region has
                         // committed: the rows committed into the range after this round would be
-                        // skipped, so the report states what exists, not what was asked for.
-                        let signed = match self.committed_sequence {
-                            Some(committed) => bound.min(committed),
-                            None => bound,
-                        };
-                        let signed = shard.until.map_or(signed, |until| until.min(signed));
-                        // A piece that ends below the cursor it starts at owes nothing and asks
-                        // for a reversed range: refuse it as a request rather than reading it.
-                        if signed < shard.seq {
-                            return InvalidRequestSnafu {
-                                region_id: self.region_id(),
-                                reason: format!(
-                                    "the piece of this region after {} ends at {signed}, below its \
-                                     own cursor, which owes no row at all",
-                                    shard.seq
-                                ),
+                        // skipped, so such a piece is read and stated at what exists. A bound the
+                        // caller stated is left as it is: the round reads it as given and states
+                        // it back at the same figure, never at a narrower one.
+                        if shard.until.is_none() {
+                            let signed = match self.committed_sequence {
+                                Some(committed) => bound.min(committed),
+                                None => bound,
+                            };
+                            // A piece that ends below the cursor it starts at owes nothing and
+                            // asks for a reversed range: refuse it rather than reading it.
+                            if signed < shard.seq {
+                                return InvalidRequestSnafu {
+                                    region_id: self.region_id(),
+                                    reason: format!(
+                                        "the piece of this region after {} ends at {signed}, below \
+                                         its own cursor, which owes no row at all",
+                                        shard.seq
+                                    ),
+                                }
+                                .fail();
                             }
-                            .fail();
+                            shard.until = Some(signed);
                         }
-                        shard.until = Some(signed);
                     }
                 }
                 capped.push(shard);
@@ -2672,12 +2681,10 @@ impl ScanInput {
     ///   state in the statistics of their `__sequence` column, which is the boundary the holder
     ///   covered of that creator's domain. A region that holds no such file never read the piece,
     ///   so the piece is no boundary it can state and it states nothing of it; a file this read
-    ///   never opened and a file whose statistics state no number prove no boundary above the
-    ///   piece's own cursor;
-    /// * a piece whose proven boundary sits below its own cursor proves nothing above what the
-    ///   caller has consumed already, so it does not advance it: the piece is restated at the
-    ///   cursor the caller gave, because a consumer that rebuilds its map from the report drops
-    ///   every piece the report leaves out;
+    ///   never opened and a file whose statistics state no number prove no boundary either;
+    /// * a piece this round proves no boundary for is stated at no figure at all: the cursor it
+    ///   was given says what the caller consumed, not what this round read, and a consumer that
+    ///   needs the piece proved refuses the round instead of advancing past it;
     /// * a holder whose own numbering the request names no piece of read its whole domain, which
     ///   it states under its own partition expression.
     pub(crate) fn state_read_pieces(&self) -> Result<()> {
@@ -2712,10 +2719,11 @@ impl ScanInput {
                         self.creator_covered_bound(*creator, expr.as_ref())
                     }
                 };
-                // A stated piece is never below the cursor it was given: the report is the whole
-                // map a consumer rebuilds, so a piece restated at its own cursor drops nothing,
-                // while one left out of the report is dropped from the rebuild.
-                let bound = bound.map_or(piece.seq, |bound| bound.max(piece.seq));
+                // A piece this round proved no boundary for states nothing: the cursor it was
+                // given says what the caller consumed, not where this round stopped reading.
+                let Some(bound) = bound else {
+                    continue;
+                };
                 self.piece_watermarks
                     .state(*creator, piece.partition_expr.as_deref(), bound);
             }
@@ -2858,24 +2866,18 @@ impl ScanInput {
             .is_some_and(|pieces| !pieces.is_empty())
     }
 
-    /// The pieces of this region's own numbering a fenced read is asked for.
-    fn own_piece_shards(&self) -> Result<Vec<CursorShard>> {
+    /// The pieces of this region's own numbering the request states, if it states any.
+    fn own_piece_shards(&self) -> Option<Vec<CursorShard>> {
         let own = self.region_metadata().region_id.as_u64();
         self.creator_slice_cursors
             .as_ref()
             .and_then(|cursors| cursors.get(&own))
             .filter(|shards| !shards.is_empty())
             .cloned()
-            .with_context(|| InvalidRequestSnafu {
-                region_id: self.region_metadata().region_id,
-                reason: "a piece-fenced read delivers a batch of this region's own rows without \
-                         stating a piece of its own numbering"
-                    .to_string(),
-            })
     }
 
     /// Filters a batch of this region's own memtable rows down to the rows the pieces it was
-    /// fenced to still owe, before any of them is delivered or reported.
+    /// given still owe, before any of them is delivered or reported.
     ///
     /// A memtable range is bounded by one floor for the whole region, so a row a more advanced
     /// piece has already consumed would otherwise be delivered by a lagging piece's read, and a
@@ -2883,31 +2885,38 @@ impl ScanInput {
     /// therefore decided against the piece whose expression selects it: it is delivered only
     /// while that piece still owes its number, exactly as a file's rows are.
     ///
-    /// A row no piece selects, a batch without a readable sequence column, and a piece this
-    /// build cannot resolve all fail the read. A fenced read never falls back to an unfiltered
-    /// scan, which would deliver rows no piece asked for.
+    /// A fenced read never falls back to an unfiltered scan, which would deliver rows no piece
+    /// asked for: a row no piece selects, a batch without a readable sequence column, and a piece
+    /// this build cannot resolve all fail it. An exact delta states the pieces it reads without
+    /// bounding every domain with them ([`Self::prove_piece_coverage`]), so a row no piece selects
+    /// is kept while any piece still owes it, and a batch is left alone only when the request
+    /// states no piece of this region at all — then one region-level floor bounds every own row.
     pub(crate) fn strict_memtable_piece_filter(
         &self,
         batch: RecordBatch,
     ) -> Result<Option<RecordBatch>> {
-        if !self.piece_fenced {
+        if !self.read_row_sequence || self.pieces_report_only {
             return Ok(Some(batch));
-        }
-        if !self.read_row_sequence {
-            return InvalidRequestSnafu {
-                region_id: self.region_metadata().region_id,
-                reason: "a piece-fenced read must read the physical row sequence".to_string(),
-            }
-            .fail();
         }
         if batch.num_rows() == 0 {
             return Ok(None);
         }
-        let shards = self.own_piece_shards()?;
+        let Some(shards) = self.own_piece_shards() else {
+            if self.piece_fenced {
+                return InvalidRequestSnafu {
+                    region_id: self.region_metadata().region_id,
+                    reason: "a piece-fenced read delivers a batch of this region's own rows \
+                             without stating a piece of its own numbering"
+                        .to_string(),
+                }
+                .fail();
+            }
+            return Ok(Some(batch));
+        };
         let sequence_column = delivered_sequences(&batch).with_context(|| UnexpectedSnafu {
             reason: format!(
-                "the piece-fenced read of region {} cannot decide its own rows without their \
-                 row sequence column",
+                "the physical-sequence read of region {} cannot decide its own rows without \
+                 their row sequence column",
                 self.region_metadata().region_id
             ),
         })?;
@@ -2924,14 +2933,23 @@ impl ScanInput {
         // A row no expression selects has no piece to be delivered under.
         let unattributed = !&attributed;
         if let Some(row) = unattributed.set_indices().next() {
-            return InvalidRequestSnafu {
-                region_id: self.region_metadata().region_id,
-                reason: format!(
-                    "row {row} of a memtable batch of this region is selected by no fenced \
-                     piece of its own numbering, so the read cannot tell which piece owes it"
-                ),
+            if self.piece_fenced {
+                return InvalidRequestSnafu {
+                    region_id: self.region_metadata().region_id,
+                    reason: format!(
+                        "row {row} of a memtable batch of this region is selected by no fenced \
+                         piece of its own numbering, so the read cannot tell which piece owes it"
+                    ),
+                }
+                .fail();
             }
-            .fail();
+            // An exact delta keeps such a row while some piece still owes it: its pieces need
+            // not cover every value domain, they only keep the rows they do not owe out.
+            let mut owed_any = BooleanBuffer::new_unset(batch.num_rows());
+            for owes in &owed {
+                owed_any.bitor_assign(owes);
+            }
+            kept.bitor_assign(&unattributed.bitand(&owed_any));
         }
         if kept.count_set_bits() == 0 {
             return Ok(None);
