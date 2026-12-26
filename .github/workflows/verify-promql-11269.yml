@@ -10,7 +10,7 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: '0'
   CARGO_BUILD_JOBS: '3'
   RUST_MIN_STACK: '8388608'
-  RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+  RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 jobs:
   check:
     if: github.repository == 'xingzihai/greptimedb'
@@ -23,13 +23,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.23.4,cargo-nextest
+      - uses: rui314/setup-mold@v1
       - name: Check toolchain
         run: |
           df -h .
-          rustup show active-toolchain
+          rustup install --profile minimal
           rustup component add rustfmt
           rustc --version
-          ld.lld --version
+          mold --version
           protoc --version
       - name: Check planner formatting
         run: cargo fmt -p query -- --check
