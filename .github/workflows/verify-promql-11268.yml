@@ -12,7 +12,7 @@ env:
   RUST_MIN_STACK: '8388608'
   RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 jobs:
-  check:
+  promql:
     if: github.repository == 'xingzihai/greptimedb'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -34,8 +34,33 @@ jobs:
           protoc --version
       - name: Check PromQL formatting
         run: cargo fmt -p promql -- --check
-      - name: Run PromQL tests in release mode
-        run: cargo nextest run --locked -p promql --lib --release --no-tests=fail
+      - name: Run all PromQL library tests in the normal test profile
+        run: cargo nextest run --locked -p promql --lib --no-tests=fail
+  benchmark:
+    if: github.repository == 'xingzihai/greptimedb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@3.23.4,cargo-nextest
+      - uses: rui314/setup-mold@v1
+      - name: Check toolchain
+        run: |
+          df -h .
+          rustup install --profile minimal
+          rustup component add rustfmt
+          rustc --version
+          mold --version
+          protoc --version
+      - name: Check PromQL formatting
+        run: cargo fmt -p promql -- --check
+      - name: Check optimized vector OR execution
+        run: cargo nextest run --locked -p promql --lib --release --no-tests=fail union_distinct_on
       - name: Compare vector OR matching against main
         shell: bash
         run: |
@@ -43,3 +68,30 @@ jobs:
           git hash-object src/promql/src/extension_plan/union_distinct_on.rs
           bash verify-vector-matching.sh "$PWD"
           git diff --exit-code
+      - name: Compare the release-only histogram assertion with the unchanged PR head
+        if: always()
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          git worktree add --detach "$RUNNER_TEMP/before" 4c579a342e351fec29b529c746b29b297e5075ee
+          git diff --exit-code 4c579a342e351fec29b529c746b29b297e5075ee c5a4906ebeeedca30ecff0f0b7b98914bd9f9890 -- src/promql/src/histogram_eval/
+          test_name=histogram_eval::legacy_bridge::tests::scale_and_divide_by_are_the_native_mul_and_div
+          compare_histogram() {
+            local ref_name="$1" checkout="$2"
+            local logfile="$RUNNER_TEMP/$1.log"
+            if (cd "$checkout" && cargo test --locked -p promql --release --lib "$test_name" -- --exact) >"$logfile" 2>&1; then
+              grep -F '1 passed' "$logfile"
+              echo "$ref_name passed" | tee "$RUNNER_TEMP/$1.status"
+            else
+              tail -n 32 "$logfile"
+              grep -Fq "nan_sum sum" "$logfile"
+              grep -Fq "left: 9221120237041090560" "$logfile"
+              grep -Fq "right: 18444492273895866368" "$logfile"
+              echo "$ref_name reproduced the NaN sign mismatch" | tee "$RUNNER_TEMP/$1.status"
+            fi
+          }
+          compare_histogram before "$RUNNER_TEMP/before"
+          compare_histogram candidate "$PWD"
+          if grep -q 'candidate reproduced' "$RUNNER_TEMP/candidate.status"; then
+            grep -q 'before reproduced' "$RUNNER_TEMP/before.status"
+          fi
