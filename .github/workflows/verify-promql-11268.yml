@@ -1,0 +1,45 @@
+name: Verify PromQL 11268
+on:
+  push:
+    branches: ['verify/promql-matching-11268-4c579a3']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_BUILD_JOBS: '3'
+  RUST_MIN_STACK: '8388608'
+  RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+jobs:
+  check:
+    if: github.repository == 'xingzihai/greptimedb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@3.23.4,cargo-nextest
+      - uses: rui314/setup-mold@v1
+      - name: Check toolchain
+        run: |
+          df -h .
+          rustup install --profile minimal
+          rustup component add rustfmt
+          rustc --version
+          mold --version
+          protoc --version
+      - name: Check PromQL formatting
+        run: cargo fmt -p promql -- --check
+      - name: Run PromQL tests in release mode
+        run: cargo nextest run --locked -p promql --lib --release --no-tests=fail
+      - name: Compare vector OR matching against main
+        shell: bash
+        run: |
+          lscpu
+          git hash-object src/promql/src/extension_plan/union_distinct_on.rs
+          bash verify-vector-matching.sh "$PWD"
+          git diff --exit-code
