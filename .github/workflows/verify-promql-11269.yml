@@ -1,0 +1,46 @@
+name: Verify PromQL 11269
+on:
+  push:
+    branches: ['verify/promql-selector-11269-072200f']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_BUILD_JOBS: '3'
+  RUST_MIN_STACK: '8388608'
+  RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+jobs:
+  check:
+    if: github.repository == 'xingzihai/greptimedb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@3.23.4,cargo-nextest
+      - name: Check toolchain
+        run: |
+          df -h .
+          rustup show active-toolchain
+          rustup component add rustfmt
+          rustc --version
+          ld.lld --version
+          protoc --version
+      - name: Check planner formatting
+        run: cargo fmt -p query -- --check
+      - name: Test PromQL planners
+        run: cargo nextest run --locked -p query --lib --no-tests=fail promql::planner
+      - name: Run the selector regression in both modes
+        shell: bash
+        run: |
+          cargo build --locked --bin greptime --bin sqlness-runner
+          target/debug/sqlness-runner bare -c ./tests/cases --bins-dir "$PWD/target/debug" -t selector_or_storage 2>&1 | tee "$RUNNER_TEMP/sqlness.log"
+          for mode in standalone distributed; do
+            grep -F "Case ./tests/cases/$mode/common/promql/selector_or_storage succeeded" "$RUNNER_TEMP/sqlness.log"
+          done
+          git diff --exit-code -- tests/cases
